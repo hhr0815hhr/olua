@@ -82,7 +82,7 @@ final class Role
             $id = Ids::uuid();
             $data = InitialRole::build($id, $name, $occupation, $sex, $roles->playerSkillIds());
             // 建号即算一次属性：新号进游戏就该是满血满蓝、面板有数（不是等第一次存档才补）
-            $applied = (new \Shared\Domain\Attributes(DbFactory::make()))->apply($data);
+            $applied = (new \Shared\Infra\Game\GameData(DbFactory::make()))->attributes()->apply($data);
             if (count($applied) > 0) {
                 $data = $applied;
             }
@@ -175,7 +175,8 @@ final class Role
 
             // 派生值重算（战斗属性只有服务端算）：算不出来（等级超曲线）就沿用库里的旧值，
             // 不要写 0 —— 写 0 等于把能玩的号变成一击必死
-            $attrsCalc = new \Shared\Domain\Attributes(DbFactory::make());
+            $game = new \Shared\Infra\Game\GameData(DbFactory::make());
+            $attrsCalc = $game->attributes();
             $appliedData = $attrsCalc->apply($data);
             if (count($appliedData) > 0) {
                 $data = $appliedData;
@@ -417,7 +418,7 @@ final class Role
             $data["attrPoints"] = $available - $total;
 
             // 四维是面板的输入：加点后必须重算（str→物攻 / vit→生命 / spi→法力）
-            $applied = (new \Shared\Domain\Attributes(DbFactory::make()))->apply($data);
+            $applied = (new \Shared\Infra\Game\GameData(DbFactory::make()))->attributes()->apply($data);
             if (count($applied) > 0) {
                 $data = $applied;
             }
@@ -558,7 +559,7 @@ final class Role
             $data["bag"] = $bag;
             $data["equipments"] = $equips;
             // 穿脱改变属性输入，必须重算面板（整理/丢弃不影响，但算一次也无害）
-            $applied = (new \Shared\Domain\Attributes(DbFactory::make()))->apply($data);
+            $applied = (new \Shared\Infra\Game\GameData(DbFactory::make()))->attributes()->apply($data);
             if (count($applied) > 0) {
                 $data = $applied;
             }

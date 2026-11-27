@@ -2,8 +2,6 @@
 
 namespace Shared\Domain;
 
-use TSF\Db\Db;
-
 /**
  * 等级曲线求值（`role_level_curves`）。
  *
@@ -12,18 +10,30 @@ use TSF\Db\Db;
  *   值 = start_value + per_level × k + accel × k × (k-1) / 2    （k = 目标级 − from_level）
  *
  * `level > 最后一段 to_level` 用最后一段外推 —— 调高等级上限不需要改曲线。
- * 进程内缓存整条曲线（4 条 × 6 段，条数是个位数，每次扫一遍也不贵，但升级循环里会被问很多次）。
+ *
+ * ## 为什么只吃行数组
+ *
+ * 曲线是**配置**，读库是 Infra 的事。这个类不 import 任何东西（连 TSF 都不），
+ * 于是经验公式可以进 `tests/unit` 跑单测：不连库、不编译、几百毫秒出结果。
  */
 final class LevelCurve
 {
-    private Db $db;
+    /** @var array<string, array<int, array>> curve 名 → 段列表 */
+    private array $curves = [];
 
-    /** @var array<string, array<int, array>>|null curve 名 → 段列表 */
-    private ?array $curves = null;
-
-    public function __construct(Db $db)
+    /**
+     * @param array<int, array> $rows `role_level_curves` 的行
+     *                            （curve / from_level / start_value / per_level / accel）
+     */
+    public function __construct(array $rows)
     {
-        $this->db = $db;
+        foreach ($rows as $row) {
+            $name = (string) ($row["curve"] ?? "");
+            if ($name === "") {
+                continue;
+            }
+            $this->curves[$name][] = $row;
+        }
     }
 
     /** 升到下一级所需经验（`exp` 曲线）；没配返回 0 */
@@ -40,7 +50,7 @@ final class LevelCurve
         if ($target < 1) {
             return null;
         }
-        $segments = $this->segmentsOf($curve);
+        $segments = $this->curves[$curve] ?? [];
         if (count($segments) === 0) {
             return null;
         }
@@ -63,25 +73,5 @@ final class LevelCurve
         $accel = (int) ($picked["accel"] ?? 0);
         $value = $start + $perLevel * $k + ($accel * $k * ($k - 1)) / 2;
         return (int) round($value);
-    }
-
-    /** @return array<int, array> 按 from_level 升序 */
-    private function segmentsOf(string $curve): array
-    {
-        if ($this->curves === null) {
-            $this->curves = [];
-            $rows = $this->db->select(
-                "SELECT curve, seq, from_level, to_level, start_value, per_level, accel"
-                . " FROM role_level_curves ORDER BY curve ASC, from_level ASC"
-            );
-            foreach ($rows as $row) {
-                $name = (string) ($row["curve"] ?? "");
-                if ($name === "") {
-                    continue;
-                }
-                $this->curves[$name][] = $row;
-            }
-        }
-        return $this->curves[$curve] ?? [];
     }
 }

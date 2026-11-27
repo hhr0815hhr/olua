@@ -897,7 +897,9 @@ final class WorldService extends Service
     private function nav(): \Shared\Domain\NavGrid
     {
         if ($this->navGrid === null) {
-            $this->navGrid = new \Shared\Domain\NavGrid(DbFactory::make());
+            // 碰撞多边形由 Infra 读好传进来：NavGrid 只做几何与寻路，不碰数据库
+            $game = new \Shared\Infra\Game\GameData(DbFactory::make());
+            $this->navGrid = new \Shared\Domain\NavGrid($game->allCollisions());
         }
         return $this->navGrid;
     }
@@ -908,8 +910,8 @@ final class WorldService extends Service
         if ($this->mpRecover >= 0) {
             return $this->mpRecover;
         }
-        $row = DbFactory::make()->first("SELECT value FROM growth_scalars WHERE `key` = 'mpRecoverPerSecond'");
-        $value = count($row) === 0 ? 0 : (int) ($row["value"] ?? 0);
+        // 标量统一走 GameData：`Db::value()` 对 float 列会静默返回默认值，踩过一次
+        $value = (int) (new \Shared\Infra\Game\GameData(DbFactory::make()))->scalar("mpRecoverPerSecond", 0.0);
         $this->mpRecover = $value > 0 ? $value : 0;
         return $this->mpRecover;
     }

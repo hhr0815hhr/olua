@@ -2,8 +2,6 @@
 
 namespace Shared\Domain;
 
-use TSF\Db\Db;
-
 /**
  * 地图可行走网格（碰撞多边形 → 32px 格子 → A*）。
  *
@@ -33,14 +31,18 @@ final class NavGrid
     /** A* 展开上限：超过就当这条路上不存在，退回直线（避免卡帧） */
     private const MAX_NODES = 4000;
 
-    private Db $db;
+    /** @var array<string, array> mapId → 多边形列表（Infra 读好传进来） */
+    private array $polygons;
 
     /** @var array<string, array{blocked: array<string, bool>, minX: int, minY: int, maxX: int, maxY: int}|null> */
     private array $maps = [];
 
-    public function __construct(Db $db)
+    /**
+     * @param array<string, array> $polygonsByMap mapId → 多边形列表
+     */
+    public function __construct(array $polygonsByMap)
     {
-        $this->db = $db;
+        $this->polygons = $polygonsByMap;
     }
 
     /** 这张图有没有配碰撞数据 */
@@ -238,7 +240,7 @@ final class NavGrid
         if (array_key_exists($mapId, $this->maps)) {
             return $this->maps[$mapId];
         }
-        $rows = $this->db->select("SELECT points FROM map_collisions WHERE map_id = ?", [$mapId]);
+        $rows = $this->polygons[$mapId] ?? [];
         if (count($rows) === 0) {
             $this->maps[$mapId] = null;
             return null;
@@ -248,8 +250,7 @@ final class NavGrid
         $minY = PHP_INT_MAX;
         $maxX = PHP_INT_MIN;
         $maxY = PHP_INT_MIN;
-        foreach ($rows as $row) {
-            $polygon = json_decode((string) ($row["points"] ?? ""), true);
+        foreach ($rows as $polygon) {
             if (!is_array($polygon) || count($polygon) < 3) {
                 continue;
             }

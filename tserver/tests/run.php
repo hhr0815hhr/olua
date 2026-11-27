@@ -28,7 +28,11 @@ $ran = 0;
 
 foreach ($files as $f) {
     echo "== " . basename($f) . " ==" . PHP_EOL;
-    $ok = require $f;
+    // 关进闭包再 require：**被包含的文件与入口共享作用域**，测试文件里的 `$failed`
+    // 会直接覆盖入口的计数器（踩过：明明有 FAIL，汇总却写"失败 0"）
+    $ok = (static function () use ($f) {
+        return require $f;
+    })();
     $ran++;
     if ($ok !== true) {
         $failed++;

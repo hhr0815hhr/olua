@@ -181,7 +181,7 @@ final class CombatRunner
             $gw->send($fd, MsgId::ROLE_UPDATE, [
                 "level" => (int) ($roleRow["level"] ?? 1),
                 "exp" => (int) ($roleData["exp"] ?? 0),
-                "expNeed" => (new \Shared\Domain\LevelCurve($db))->expNeed((int) ($roleRow["level"] ?? 1)),
+                "expNeed" => (new \Shared\Infra\Game\GameData($db))->levelCurve()->expNeed((int) ($roleRow["level"] ?? 1)),
                 "hp" => (int) ($roleData["hp"] ?? 0),
                 "mp" => (int) $roleData["mp"],
                 "bindGold" => (int) ($roleData["bindGold"] ?? 0),
@@ -346,7 +346,7 @@ final class CombatRunner
         }
         $meta = \Shared\Domain\RoomKey::parse($roomKey);
         $mapId = (string) ($meta["map"] ?? "");
-        $settled = (new \Shared\Domain\ExpSettlement($db))->grantKill(
+        $settled = (new \Shared\Infra\Exp\ExpSettlement($db))->grantKill(
             $roleId,
             (int) ($role["level"] ?? 1),
             $monsterLevel,

@@ -18,15 +18,17 @@
 
 ```
 shared/src/                 两个进程共用的库（各自的 project.json 把它挂进 sources）
-  Protocol/   MsgId 等协议常量
-  Domain/     纯规则：RoleAuthority / Attributes / ExpSettlement / LevelCurve /
-              NavGrid / RoomKey / Bag / InitialRole
-  Infra/      外部世界：Db/（仓储与连接）· Auth/（JWT、密码）· Config/（快照）
+  Protocol/   MsgId（线上协议）· SvcCmd（进程内消息）
+  Domain/     纯规则，**不 import 任何东西**：RoleAuthority / Attributes / ExpRule /
+              LevelCurve / NavGrid / RoomKey / Bag / InitialRole / StatSource（端口）
+  Infra/      外部世界：Game/GameData（配置唯一读取口，实现 StatSource）·
+              Exp/ExpSettlement（经验入账与升级）· Db/（仓储与连接）·
+              Auth/（JWT、密码）· Config/（快照）
   Support/    Http/（Envelope 统一响应壳 + HttpServer 装配）
 login/src/App/Handlers/      Auth / Role / Zone / GameConfig（HTTP handler）
-game/src/App/                World（在场与 AI）/ Combat / Drop
-tests/run.php                Domain 单测入口（不编译、不起服务）
-tests/unit/                  BagTest / RoomKeyTest …
+game/src/App/                WorldService（Service actor：在场/AI/血蓝）+ CombatRunner + DropRunner
+tests/run.php                Domain 单测入口（不编译、不起服务、不连库）
+tests/unit/                  Bag / RoomKey / ExpRule / LevelCurve
 tools/                       冒烟与数据脚本（Node，直连库与 WS）
 migrations/                  SQL 迁移（`001_x.mysql.sql`，由 TSF Migrator 执行）
 ```
@@ -37,12 +39,14 @@ migrations/                  SQL 迁移（`001_x.mysql.sql`，由 TSF Migrator �
 php85 tests/run.php
 ```
 
-### 还没搬完的部分
+### 分层现状
 
-- `game/src/App/` 目前还是**静态类**（`World::tick()` 之类），不是骨架里的 Service actor。
-  转成 Service 要改状态归属与调用方式（`spawn()` + 内部消息），属于行为性改动，单独一轮做。
-- `Domain/` 里 `Attributes` / `LevelCurve` / `ExpSettlement` / `NavGrid` 仍然接 `Db` 参数，
-  还没做到"零依赖"。要做到得先把曲线、碰撞这些配置在 `Infra` 读成数组再注入。
+- `game` 是**一个 Service actor**：房间表、怪物内存态、节拍、寻路缓存都在成员变量里，
+  handler 只做「拆参数 + `deliverAs`」。`CombatRunner` / `DropRunner` 是它的协作对象，不各存一份状态。
+- `Domain/` 里没有任何 `Db` 依赖：配置由 `Infra\Game\GameData` 读成数组/实现端口后注入，
+  所以经验公式、曲线求值、背包落点、房间键都能在 `tests/unit` 里跑。
+- 还留在 `App` 层的 SQL：`CombatRunner` 读 `monsters` / `skills` 静态数值（属于"这次出手要用的数据"，
+  放 Infra 也行，但不影响分层正确性）。
 
 ## 本地跑
 

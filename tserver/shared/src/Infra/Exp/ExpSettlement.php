@@ -1,30 +1,26 @@
 <?php
 
-namespace Shared\Domain;
+namespace Shared\Infra\Exp;
 
+use Shared\Domain\ExpRule;
+use Shared\Domain\LevelCurve;
 use Shared\Infra\Db\AccountRepo;
 use Shared\Infra\Db\DbFactory;
 use Shared\Infra\Db\RoleRepo;
+use Shared\Infra\Game\GameData;
 use TSF\Db\Db;
 use TSF\Kernel\Logger;
 
 /**
  * 击杀经验与升级结算（服务端唯一能给经验的地方）。
  *
- * ## 公式（与参考端 `killExpFor` + 地图倍率同口径）
- *
- * ```
- * gap = |角色等级 − 怪物等级|；gap >= expGain.maxLevelGap → 0 经验
- * base = round((怪物等级 + 1) × expGain.expPerLevel × (1 − gap / maxLevelGap))，下限 1
- * gain = floor(base × map_rules.exp_rate / 100)      // exp_rate 缺省 100；0 = 这张图不给经验
- * ```
- *
- * 标量读 `growth_scalars`（管理端改完下一刀就生效）。
+ * 规则在 `Domain\ExpRule`（纯函数，`tests/unit` 可测），这里只负责：
+ * 读配置 → 调规则 → 循环升级 → 重算属性 → 写库。
  *
  * ## 升级规则
  *
  * 循环：`exp >= 本级所需` → 扣掉、等级 +1、**技能点 +1、属性点 +1**（与参考端一致），
- * 直到经验不够或到 `roleMaxLevel`。所需的「本级经验」来自 `role_level_curves` 的 `exp` 曲线。
+ * 直到经验不够或到 `roleMaxLevel`。所需经验来自 `role_level_curves` 的 `exp` 曲线。
  *
  * ## 修订号冲突
  *
@@ -34,10 +30,12 @@ use TSF\Kernel\Logger;
 final class ExpSettlement
 {
     private Db $db;
+    private GameData $game;
 
     public function __construct(Db $db)
     {
         $this->db = $db;
+        $this->game = new GameData($db);
     }
 
     /**
@@ -67,8 +65,8 @@ final class ExpSettlement
         }
         $exp = (int) ($data["exp"] ?? 0) + $gain;
 
-        $curves = new LevelCurve($this->db);
-        $maxLevel = $this->scalar("roleMaxLevel", 200);
+        $curves = $this->game->levelCurve();
+        $maxLevel = (int) $this->game->scalar("roleMaxLevel", 200.0);
         $leveledUp = false;
         $gained = 0;
         while ($level < $maxLevel) {
@@ -93,8 +91,7 @@ final class ExpSettlement
             $data["attrPoints"] = (int) ($data["attrPoints"] ?? 0) + $gained;
         }
         // 升级后属性必须重算（上限变大、面板变强）—— 与存档保存路径同一套算法
-        $attributes = new Attributes($this->db);
-        $applied = $attributes->apply($data);
+        $applied = $this->game->attributes()->apply($data);
         if (count($applied) > 0) {
             $data = $applied;
         }
@@ -123,59 +120,24 @@ final class ExpSettlement
     /** 一次击杀该给多少经验（0 = 不给） */
     public function killExp(int $roleLevel, int $monsterLevel, string $mapId): int
     {
-        $perLevel = $this->scalar("expGain.expPerLevel", 0);
-        $maxGap = $this->scalar("expGain.maxLevelGap", 0);
-        if ($perLevel <= 0 || $maxGap <= 0) {
-            // 配置读不到就不给经验（显眼的坏配置，比悄悄用常数好）
-            return 0;
-        }
-        $gap = abs($roleLevel - $monsterLevel);
-        if ($gap >= $maxGap) {
-            return 0;
-        }
-        $base = (int) round(($monsterLevel + 1) * $perLevel * (1.0 - $gap / $maxGap));
-        if ($base < 1) {
-            $base = 1;
-        }
-        $rate = $this->expRateOf($mapId);
-        if ($rate <= 0) {
-            return 0;
-        }
-        $gain = (int) floor($base * $rate / 100);
-        return $gain > 0 ? $gain : 0;
-    }
-
-    /** 地图经验倍率（`map_rules.exp_rate`，100 = 原值；没这一行按 100） */
-    private function expRateOf(string $mapId): int
-    {
-        $value = $this->db->value("SELECT exp_rate FROM map_rules WHERE map_id = ?", [$mapId], 100);
-        $rate = (int) $value;
-        return $rate >= 0 ? $rate : 100;
-    }
-
-    /**
-     * `growth_scalars` 标量。
-     *
-     * **不能用 `Db::value()`**：它只接受 int / string 首列，遇到 `float`（本表的 `value` 是 DOUBLE）
-     * 会**静默返回默认值** —— 表现为「配置明明配了 5，代码里读到 0」，排查代价很高。
-     */
-    private function scalar(string $key, int $fallback): int
-    {
-        $row = $this->db->first("SELECT value FROM growth_scalars WHERE `key` = ?", [$key]);
-        if (count($row) === 0) {
-            return $fallback;
-        }
-        $raw = $row["value"] ?? null;
-        if ($raw === null || $raw === "") {
-            return $fallback;
-        }
-        $number = (int) $raw;
-        return $number > 0 ? $number : $fallback;
+        return ExpRule::killExp(
+            $roleLevel,
+            $monsterLevel,
+            $this->game->mapExpRate($mapId),
+            $this->game->scalar("expGain.expPerLevel", 0.0),
+            $this->game->scalar("expGain.maxLevelGap", 0.0)
+        );
     }
 
     /** 当前毫秒（与账号表同一口径） */
     public static function nowMs(): int
     {
         return AccountRepo::nowMs();
+    }
+
+    /** 曲线（给调用方算 expNeed 用，避免各自再 new 一次） */
+    public function curve(): LevelCurve
+    {
+        return $this->game->levelCurve();
     }
 }

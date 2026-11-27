@@ -2,7 +2,6 @@
 
 namespace Shared\Domain;
 
-use TSF\Db\Db;
 
 /**
  * 角色战斗属性汇总（服务端唯一算法）。
@@ -42,13 +41,17 @@ final class Attributes
         "taoistDefense",
     ];
 
-    private Db $db;
     private LevelCurve $curves;
+    private StatSource $stats;
 
-    public function __construct(Db $db)
+    /**
+     * @param LevelCurve $curves 等级曲线（纯计算）
+     * @param StatSource $stats  装备 / 战魂称号军衔 / 标量 / 权重的**数据端口**（Infra 实现）
+     */
+    public function __construct(LevelCurve $curves, StatSource $stats)
     {
-        $this->db = $db;
-        $this->curves = new LevelCurve($db);
+        $this->curves = $curves;
+        $this->stats = $stats;
     }
 
     /**
@@ -165,7 +168,7 @@ final class Attributes
     /** 战斗力 = Σ 权重 × 取值（区间取两端之和） */
     private function combatOf(int $maxHp, array $ranges): int
     {
-        $rows = $this->db->select("SELECT `key`, weight FROM combat_weights");
+        $rows = $this->stats->weights();
         $total = 0.0;
         foreach ($rows as $row) {
             $key = (string) ($row["key"] ?? "");
@@ -218,13 +221,7 @@ final class Attributes
             if ($id === "") {
                 continue;
             }
-            $row = $this->db->first(
-                "SELECT max_hp, hp_recover, physical_attack_min, physical_attack_max,"
-                . " magic_attack_min, magic_attack_max, taoist_attack_min, taoist_attack_max,"
-                . " physical_defense_min, physical_defense_max, magic_defense_min, magic_defense_max,"
-                . " taoist_defense_min, taoist_defense_max FROM equipment_variants WHERE id = ?",
-                [$id]
-            );
+            $row = $this->stats->equipmentRow($id);
             if (count($row) > 0) {
                 $rows[] = $row;
             }
@@ -245,13 +242,7 @@ final class Attributes
             if ($level < 1) {
                 continue;
             }
-            $row = $this->db->first(
-                "SELECT max_hp, hp_recover, physical_attack_min, physical_attack_max,"
-                . " magic_attack_min, magic_attack_max, taoist_attack_min, taoist_attack_max,"
-                . " physical_defense_min, physical_defense_max, magic_defense_min, magic_defense_max,"
-                . " taoist_defense_min, taoist_defense_max FROM `" . $table . "` WHERE level = ?",
-                [$level]
-            );
+            $row = $this->stats->growthRow($table, $level);
             if (count($row) > 0) {
                 $rows[] = $row;
             }
@@ -261,29 +252,21 @@ final class Attributes
 
     private function attrPointRatio(): float
     {
-        $value = $this->db->first("SELECT value FROM growth_scalars WHERE `key` = 'attrPointRatio'");
-        if (count($value) === 0) {
+        $scalars = $this->stats->scalars();
+        if (!array_key_exists("attrPointRatio", $scalars)) {
             return self::DEFAULT_ATTR_POINT_RATIO;
         }
-        $raw = $value["value"] ?? null;
-        if ($raw === null || $raw === "") {
-            return self::DEFAULT_ATTR_POINT_RATIO;
-        }
-        $ratio = (float) $raw;
+        $ratio = $scalars["attrPointRatio"];
         return $ratio >= 0.0 ? $ratio : self::DEFAULT_ATTR_POINT_RATIO;
     }
 
     /** 标量（注意 `Db::value()` 不支持 float 列，见 ExpSettlement 的同类注释） */
     private function scalar(string $key, int $fallback): float
     {
-        $row = $this->db->first("SELECT value FROM growth_scalars WHERE `key` = ?", [$key]);
-        if (count($row) === 0) {
+        $scalars = $this->stats->scalars();
+        if (!array_key_exists($key, $scalars)) {
             return (float) $fallback;
         }
-        $raw = $row["value"] ?? null;
-        if ($raw === null || $raw === "") {
-            return (float) $fallback;
-        }
-        return (float) $raw;
+        return $scalars[$key];
     }
 }
