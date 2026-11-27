@@ -22,28 +22,35 @@ use TSF\Kernel\Logger;
  *   （`bagRow × bagCol` 在客户端配置里），否则 `placed` 的 row/col 会算错格子。
  * - 稀有掉落的全服公告（`DROP_NOTICE`）、单图掉落数量上限、过期清扫。
  */
-final class Drop
+final class DropRunner
 {
+    /** 世界状态由 WorldService 持有：runner 只借用，不复制 */
+    private WorldService $world;
+
+    public function __construct(WorldService $world)
+    {
+        $this->world = $world;
+    }
     /**
      * 拾取（`PICK` → `PICKED` + `DROP_REMOVE`）。
      *
      * 校验顺序刻意与客户端的提示文案对齐（docs/18 §6.4）：不存在 / 过期 / 保护期 / 背包满。
      * 入包是**服务端算落点**（`Bag::findSlot` 按 7×11 网格），客户端只照着 `placed` 填格子。
      */
-    public static function pick(int $fd, int $uid, string $dropId): void
+    public function pick(int $fd, int $uid, string $dropId): void
     {
-        $gw = World::gatewayOrNull();
+        $gw = $this->world->gatewayOrNull();
         if ($gw === null) {
             return;
         }
         if ($dropId === "") {
-            self::pickFail($gw, $fd, "", "bad-request", "缺少 dropId");
+            $this->pickFail($gw, $fd, "", "bad-request", "缺少 dropId");
             return;
         }
-        $player = World::playerOf($fd);
-        $roomKey = World::roomKeyOf($fd);
+        $player = $this->world->playerOf($fd);
+        $roomKey = $this->world->roomKeyOf($fd);
         if ($roomKey === "" || count($player) === 0) {
-            self::pickFail($gw, $fd, $dropId, "not-in-world", "还没进图");
+            $this->pickFail($gw, $fd, $dropId, "not-in-world", "还没进图");
             return;
         }
         $meta = RoomKey::parse($roomKey);
@@ -54,19 +61,19 @@ final class Drop
         $repo = new DropRepo($db);
         $drop = $repo->dropById($dropId);
         if (count($drop) === 0 || (string) ($drop["map_id"] ?? "") !== $mapId || (int) ($drop["zone_id"] ?? 0) !== $zoneId) {
-            self::pickFail($gw, $fd, $dropId, "missing", "东西已经不在地上了");
+            $this->pickFail($gw, $fd, $dropId, "missing", "东西已经不在地上了");
             return;
         }
 
-        $now = self::nowMs();
+        $now = $this->nowMs();
         if ((int) ($drop["expire_at"] ?? 0) <= $now) {
             $repo->deleteDrop($dropId);
-            World::broadcast($roomKey, MsgId::DROP_REMOVE, [
+            $this->world->broadcast($roomKey, MsgId::DROP_REMOVE, [
                 "mapId" => $mapId,
                 "dropIds" => [$dropId],
                 "reason" => "expired",
             ]);
-            self::pickFail($gw, $fd, $dropId, "expired", "已经消失了");
+            $this->pickFail($gw, $fd, $dropId, "expired", "已经消失了");
             return;
         }
 
@@ -97,7 +104,7 @@ final class Drop
         $account = $accounts->byNumId($uid);
         $roleId = (string) ($account["online_role_id"] ?? "");
         if ($roleId === "") {
-            self::pickFail($gw, $fd, $dropId, "no-role", "还没选角色");
+            $this->pickFail($gw, $fd, $dropId, "no-role", "还没选角色");
             return;
         }
         $roles = new \Shared\Infra\Db\RoleRepo($db);
@@ -108,14 +115,14 @@ final class Drop
         for ($attempt = 0; $attempt < 2; $attempt += 1) {
             $role = $roles->byId($roleId);
             if (count($role) === 0) {
-                self::pickFail($gw, $fd, $dropId, "no-role", "角色不存在");
+                $this->pickFail($gw, $fd, $dropId, "no-role", "角色不存在");
                 return;
             }
-            $data = self::decodeData((string) ($role["data"] ?? ""));
+            $data = $this->decodeData((string) ($role["data"] ?? ""));
             $grid = \Shared\Domain\Bag::ensureGrid($data["bag"] ?? []);
             $slot = \Shared\Domain\Bag::findSlot($grid, $goodId, $wantCount, $maxStack, $bound);
             if ($slot === null) {
-                self::pickFail($gw, $fd, $dropId, "full", "背包已满");
+                $this->pickFail($gw, $fd, $dropId, "full", "背包已满");
                 return;
             }
             $take = $wantCount;
@@ -158,7 +165,7 @@ final class Drop
             }
         }
         if ($placed === null) {
-            self::pickFail($gw, $fd, $dropId, "busy", "存档正在更新，请再试一次");
+            $this->pickFail($gw, $fd, $dropId, "busy", "存档正在更新，请再试一次");
             return;
         }
 
@@ -169,7 +176,7 @@ final class Drop
             $db->exec("UPDATE world_drops SET count = ? WHERE drop_id = ?", [$remain, $dropId]);
         } else {
             $repo->deleteDrop($dropId);
-            World::broadcast($roomKey, MsgId::DROP_REMOVE, [
+            $this->world->broadcast($roomKey, MsgId::DROP_REMOVE, [
                 "mapId" => $mapId,
                 "dropIds" => [$dropId],
                 "reason" => "picked",
@@ -191,7 +198,7 @@ final class Drop
         Logger::info("picked", ["drop" => $dropId, "good" => $goodId, "count" => $taken, "role" => $roleId]);
     }
 
-    private static function pickFail(\TSF\Gateway\Gateway $gw, int $fd, string $dropId, string $code, string $message): void
+    private function pickFail(\TSF\Gateway\Gateway $gw, int $fd, string $dropId, string $code, string $message): void
     {
         $gw->send($fd, MsgId::PICKED, [
             "dropId" => $dropId,
@@ -202,7 +209,7 @@ final class Drop
     }
 
     /** @return array 角色存档（JSON 文本解出来） */
-    private static function decodeData(string $raw): array
+    private function decodeData(string $raw): array
     {
         if ($raw === "") {
             return [];
@@ -215,14 +222,14 @@ final class Drop
     private const ANNOUNCE_MIN_INTERVAL_MS = 30000;
 
     /** 最近一次公告时刻（进程内；单进程部署下这就是全服节流） */
-    private static int $announcedAt = 0;
+    private int $announcedAt = 0;
 
     /**
      * 击杀掉落。
      *
      * @param array $attacker {accountId, roleId, name}
      */
-    public static function onKill(
+    public function onKill(
         string $roomKey,
         array $monster,
         array $attacker,
@@ -242,13 +249,13 @@ final class Drop
             return;
         }
 
-        $entries = self::entriesOf($repo, $config);
+        $entries = $this->entriesOf($repo, $config);
         if (count($entries) === 0) {
             return;
         }
-        $picks = self::rangeOf($config["picks"] ?? "", 1, 1);
+        $picks = $this->rangeOf($config["picks"] ?? "", 1, 1);
 
-        $now = self::nowMs();
+        $now = $this->nowMs();
         $protectMs = Config::getInt("drop.protect_ms", 5000);
         $ttlMs = Config::getInt("drop.ttl_ms", 60000);
         $scatter = Config::getInt("drop.scatter_radius", 24);
@@ -257,21 +264,21 @@ final class Drop
         $baseX = (int) ($monster["x"] ?? 0);
         $baseY = (int) ($monster["y"] ?? 0);
 
-        $rolls = self::randInt($picks[0], $picks[1]);
+        $rolls = $this->randInt($picks[0], $picks[1]);
         $spawned = 0;
         $announceItems = [];
         for ($i = 0; $i < $rolls; $i += 1) {
-            $picked = self::pickOne($entries);
+            $picked = $this->pickOne($entries);
             if ($picked === null) {
                 continue;
             }
-            $countRange = self::rangeOf($picked["count"] ?? "", 1, 1);
-            $count = self::randInt($countRange[0], $countRange[1]);
+            $countRange = $this->rangeOf($picked["count"] ?? "", 1, 1);
+            $count = $this->randInt($countRange[0], $countRange[1]);
             if ($count <= 0) {
                 $count = 1;
             }
-            $x = $baseX + self::randInt(-$scatter, $scatter);
-            $y = $baseY + self::randInt(-$scatter, $scatter);
+            $x = $baseX + $this->randInt(-$scatter, $scatter);
+            $y = $baseY + $this->randInt(-$scatter, $scatter);
 
             $dropId = $repo->insertDrop(
                 $zoneId,
@@ -292,7 +299,7 @@ final class Drop
             );
 
             // 同一房间所有在场者都收到（含击杀者自己 —— 铺地只有这一条入口）
-            World::broadcast($roomKey, MsgId::DROP_SPAWN, [
+            $this->world->broadcast($roomKey, MsgId::DROP_SPAWN, [
                 "dropId" => $dropId,
                 "goodId" => (string) ($picked["goodId"] ?? ""),
                 "count" => $count,
@@ -313,7 +320,7 @@ final class Drop
 
         if ($spawned > 0) {
             Logger::info("drops spawned", ["room" => $roomKey, "count" => $spawned]);
-            self::maybeAnnounce($mapId, (string) ($attacker["name"] ?? ""), $monsterLabel, $monsterTier, $announceItems);
+            $this->maybeAnnounce($mapId, (string) ($attacker["name"] ?? ""), $monsterLabel, $monsterTier, $announceItems);
         }
     }
 
@@ -323,7 +330,7 @@ final class Drop
      * 只对 `tier='boss'` 生效，且本次掉落里至少有一件——掉一堆杂货不该刷屏。
      * 物品显示名优先取 `items`/`equipments` 的 `label`，查不到回落到 id（宁可显示 id，不要不显示）。
      */
-    private static function maybeAnnounce(
+    private function maybeAnnounce(
         string $mapId,
         string $killerName,
         string $monsterLabel,
@@ -333,11 +340,11 @@ final class Drop
         if ($monsterTier !== "boss" || count($items) === 0) {
             return;
         }
-        $now = self::nowMs();
-        if ($now - self::$announcedAt < self::ANNOUNCE_MIN_INTERVAL_MS) {
+        $now = $this->nowMs();
+        if ($now - $this->announcedAt < self::ANNOUNCE_MIN_INTERVAL_MS) {
             return;
         }
-        self::$announcedAt = $now;
+        $this->announcedAt = $now;
 
         $repo = new DropRepo(\Shared\Infra\Db\DbFactory::make());
         $payloadItems = [];
@@ -349,7 +356,7 @@ final class Drop
                 "count" => (int) ($item["count"] ?? 1),
             ];
         }
-        World::broadcastAll(MsgId::DROP_NOTICE, [
+        $this->world->broadcastAll(MsgId::DROP_NOTICE, [
             "killerName" => $killerName,
             "monsterLabel" => $monsterLabel,
             "mapId" => $mapId,
@@ -359,7 +366,7 @@ final class Drop
     }
 
     /** @return array<int, array> 掉落项列表 */
-    private static function entriesOf(DropRepo $repo, array $config): array
+    private function entriesOf(DropRepo $repo, array $config): array
     {
         $source = (string) ($config["source"] ?? "");
         $raw = "";
@@ -382,7 +389,7 @@ final class Drop
      * @param array<int, array> $entries
      * @return array|null null = 这一次什么也没掉
      */
-    private static function pickOne(array $entries): ?array
+    private function pickOne(array $entries): ?array
     {
         $candidates = [];
         $total = 0.0;
@@ -394,7 +401,7 @@ final class Drop
             if ($chance <= 0.0) {
                 continue;
             }
-            if ($chance < 1.0 && (self::randInt(0, 10000) / 10000.0) > $chance) {
+            if ($chance < 1.0 && ($this->randInt(0, 10000) / 10000.0) > $chance) {
                 continue;
             }
             $weight = (float) ($entry["weight"] ?? 0.0);
@@ -407,7 +414,7 @@ final class Drop
         if ($total <= 0.0 || count($candidates) === 0) {
             return null;
         }
-        $roll = self::randInt(0, 1000000) / 1000000.0 * $total;
+        $roll = $this->randInt(0, 1000000) / 1000000.0 * $total;
         $acc = 0.0;
         foreach ($candidates as $item) {
             $acc += (float) $item["weight"];
@@ -421,7 +428,7 @@ final class Drop
     }
 
     /** 解析 `[min,max]`（也接受单个数字）；解析失败用兜底 */
-    private static function rangeOf($raw, int $fallbackMin, int $fallbackMax): array
+    private function rangeOf($raw, int $fallbackMin, int $fallbackMax): array
     {
         if (is_array($raw)) {
             $min = (int) ($raw[0] ?? $fallbackMin);
@@ -439,7 +446,7 @@ final class Drop
         return [$fallbackMin, $fallbackMax];
     }
 
-    private static function randInt(int $min, int $max): int
+    private function randInt(int $min, int $max): int
     {
         if ($max <= $min) {
             return $min;
@@ -447,7 +454,7 @@ final class Drop
         return random_int($min, $max);
     }
 
-    private static function nowMs(): int
+    private function nowMs(): int
     {
         return (int) (microtime(true) * 1000.0);
     }

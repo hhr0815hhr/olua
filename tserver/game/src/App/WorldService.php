@@ -8,6 +8,9 @@ use Shared\Infra\Db\RoleRepo;
 use Shared\Infra\Db\WorldRepo;
 use Shared\Domain\RoomKey;
 use Shared\Protocol\MsgId;
+use Shared\Protocol\SvcCmd;
+use TSF\Service\Message;
+use TSF\Service\Service;
 use TSF\Gateway\Gateway;
 use TSF\Kernel\Config;
 use TSF\Kernel\Logger;
@@ -29,27 +32,27 @@ use TSF\Protocol\Msg;
  * **还没做**（P4/P5）：怪物 AI 与位置广播（`MONSTER_AI`）、战斗结算、掉落、进图门槛校验、
  * 分线与副本。怪物的 hp 目前只来自 `world_monsters` 的落库值，进程内不改它。
  */
-final class World
+final class WorldService extends Service
 {
-    private static ?Gateway $gateway = null;
+    private Gateway $gw;
 
     /** @var array<string, array<int, array>> roomKey → fd → 玩家 */
-    private static array $rooms = [];
+    private array $rooms = [];
 
     /** @var array<string, array<string, array>> roomKey → instanceId → 怪物实例（内存权威） */
-    private static array $monsters = [];
+    private array $monsters = [];
 
     /** 100ms 每拍自增；每 10 拍（1s）做一次重生检查 */
-    private static int $beats = 0;
+    private int $beats = 0;
 
     /** 怪物静态数值缓存（key → 移动/侦测/攻击），一个进程读一次 */
-    private static array $monsterStatic = [];
+    private array $monsterStatic = [];
 
     /** 每秒回蓝（-1 = 还没读过） */
-    private static int $mpRecover = -1;
+    private int $mpRecover = -1;
 
     /** 寻路网格（懒加载，进程内复用） */
-    private static ?\Shared\Domain\NavGrid $navGrid = null;
+    private ?\Shared\Domain\NavGrid $navGrid = null;
 
     /**
      * 攻击判定距离（世界单位）：进了这个圈就停下开打。
@@ -61,19 +64,83 @@ final class World
     private const ATTACK_RANGE = 30;
 
     /** 有位置变化待广播（100ms 一拍，没变化就不发） */
-    private static bool $dirty = false;
+    private bool $dirty = false;
 
-    public static function setGateway(Gateway $gw): void
+    /** 战斗与掉落是「同一个 actor 内的协作对象」：共享世界状态，不各自持有一份 */
+    private CombatRunner $combat;
+    private DropRunner $drop;
+
+    public function __construct(Gateway $gw)
     {
-        self::$gateway = $gw;
+        $this->gw = $gw;
+        $this->combat = new CombatRunner($this);
+        $this->drop = new DropRunner($this);
+    }
+
+    /** 掉落器对外暴露：击杀结算在 CombatRunner 里，掉落由 DropRunner 负责，两者都归这个 actor */
+    public function dropRunner(): DropRunner
+    {
+        return $this->drop;
+    }
+
+    public function onStart(): void
+    {
+        // 世界节拍：100ms 一拍（在场广播 + 怪物 AI + 血蓝结算）
+        $this->interval(100, SvcCmd::TICK);
+        Logger::info("world service started", ["addr" => $this->addr()]);
+    }
+
+    /**
+     * handler 只做「拆参数 + 投递」，规则全在这里 —— 这样同一段逻辑也能被定时器
+     * 和 GM 命令复用（它们发的也是同一条内部消息）。
+     *
+     * AOT 红线：**不能 `switch ($m->msgId)`**（对象属性不能进 switch），必须用 if 链。
+     */
+    public function onMessage(Message $m): void
+    {
+        if ($m->msgId === SvcCmd::TICK) {
+            $this->tick();
+            return;
+        }
+        $data = is_array($m->data) ? $m->data : [];
+        $fd = (int) ($data["fd"] ?? 0);
+        if ($fd <= 0) {
+            return;
+        }
+        if ($m->msgId === SvcCmd::JOIN) {
+            $this->join($fd, (int) ($data["uid"] ?? 0), (string) ($data["mapId"] ?? ""));
+            return;
+        }
+        if ($m->msgId === SvcCmd::MOVE) {
+            $this->move(
+                $fd,
+                (string) ($data["mapId"] ?? ""),
+                (int) ($data["x"] ?? 0),
+                (int) ($data["y"] ?? 0),
+                (bool) ($data["moving"] ?? false)
+            );
+            return;
+        }
+        if ($m->msgId === SvcCmd::CAST) {
+            $cast = is_array($data["cast"] ?? null) ? $data["cast"] : [];
+            $this->combat->cast($fd, (int) ($data["uid"] ?? 0), $cast);
+            return;
+        }
+        if ($m->msgId === SvcCmd::PICK) {
+            $this->drop->pick($fd, (int) ($data["uid"] ?? 0), (string) ($data["dropId"] ?? ""));
+            return;
+        }
+        if ($m->msgId === SvcCmd::DISCONNECT) {
+            $this->disconnect($fd);
+        }
     }
 
     //#region 进出房间
 
     /** 进图登记：回 `WORLD`（全量怪物）+ 一帧 `PLAYERS(full)` */
-    public static function join(int $fd, int $uid, string $mapId): void
+    public function join(int $fd, int $uid, string $mapId): void
     {
-        $gw = self::$gateway;
+        $gw = $this->gw;
         if ($gw === null) {
             return;
         }
@@ -122,9 +189,9 @@ final class World
         $key = RoomKey::of($zoneId, $mapId, $slot);
 
         // 换图：先从旧房间退出去（会通知旧房间的人）
-        self::leave($fd);
+        $this->leave($fd);
 
-        $data = self::roleData($role);
+        $data = $this->roleData($role);
         // 服务端承认的位置（mapAt）：客户端无权书写，进图门槛以后只认它
         (new RoleRepo($db))->setMapAt($roleId, $mapId);
         $maxHp = (int) ($data["maxHp"] ?? 100);
@@ -153,20 +220,20 @@ final class World
             "hpRecover" => (int) ($data["hpRecover"] ?? 0),
             "mv" => false,
             "sx" => $sex,
-            "def" => self::defenseOf($data),
+            "def" => $this->defenseOf($data),
             "dead" => false,
             "respawnAt" => 0,
-            "vitalsSavedAt" => self::nowMs(),
+            "vitalsSavedAt" => $this->nowMs(),
         ];
-        self::$rooms[$key][$fd] = $player;
+        $this->rooms[$key][$fd] = $player;
 
         // 世界快照：怪物来自 world_monsters（这张图这一线的存活实例）
-        self::$monsters[$key] = [];
+        $this->monsters[$key] = [];
         foreach ((new WorldRepo($db))->monsters($zoneId, $mapId, $slot) as $row) {
             $id = (string) ($row["instance_id"] ?? "");
             $monsterKey = (string) ($row["monster_key"] ?? "");
-            $stats = self::statsOf($monsterKey);
-            self::$monsters[$key][$id] = [
+            $stats = $this->statsOf($monsterKey);
+            $this->monsters[$key][$id] = [
                 "instanceId" => $id,
                 "monsterKey" => $monsterKey,
                 "hp" => (int) ($row["hp"] ?? 0),
@@ -184,19 +251,19 @@ final class World
                 "nextAttackAt" => 0,
             ];
         }
-        $gw->send($fd, MsgId::WORLD, self::worldPayload($key, $zoneId, $mapId, $slot));
+        $gw->send($fd, MsgId::WORLD, $this->worldPayload($key, $zoneId, $mapId, $slot));
 
         // 先给新来的人一份全量在场
         $gw->send($fd, MsgId::PLAYERS, [
             "mapId" => $mapId,
-            "t" => self::nowMs(),
+            "t" => $this->nowMs(),
             "full" => true,
-            "players" => self::entriesOf($key),
+            "players" => $this->entriesOf($key),
             "left" => [],
         ]);
         // 再让别人看见他（增量里带他这一条）
-        self::$dirty = true;
-        Logger::info("world join", ["fd" => $fd, "uid" => $uid, "room" => $key, "monsters" => count(self::$monsters[$key] ?? [])]);
+        $this->dirty = true;
+        Logger::info("world join", ["fd" => $fd, "uid" => $uid, "room" => $key, "monsters" => count($this->monsters[$key] ?? [])]);
     }
 
     /**
@@ -205,46 +272,46 @@ final class World
      * **不收客户端的 hp**：血蓝归服务端结算。客户端帧里可能还带着 `hp`（旧协议），
      * 一律忽略 —— 采信它等于给改包开了"自己回血"的口子。
      */
-    public static function move(int $fd, string $mapId, int $x, int $y, bool $moving): void
+    public function move(int $fd, string $mapId, int $x, int $y, bool $moving): void
     {
-        $key = self::roomOf($fd);
+        $key = $this->roomOf($fd);
         if ($key === "") {
             return;
         }
-        $player = self::$rooms[$key][$fd];
+        $player = $this->rooms[$key][$fd];
         if ((string) ($player["mapId"] ?? "") !== $mapId) {
             // 位置上报的图与登记的不同：说明客户端还没换图成功，忽略这一帧（等 worldJoin 重登记）
             return;
         }
-        self::$rooms[$key][$fd]["x"] = $x;
-        self::$rooms[$key][$fd]["y"] = $y;
-        self::$rooms[$key][$fd]["mv"] = $moving;
-        self::$dirty = true;
+        $this->rooms[$key][$fd]["x"] = $x;
+        $this->rooms[$key][$fd]["y"] = $y;
+        $this->rooms[$key][$fd]["mv"] = $moving;
+        $this->dirty = true;
     }
 
     /** 离开房间（断线 / 换图）：通知同房间的人 he left */
-    public static function leave(int $fd): void
+    public function leave(int $fd): void
     {
-        $key = self::roomOf($fd);
+        $key = $this->roomOf($fd);
         if ($key === "") {
             return;
         }
-        $player = self::$rooms[$key][$fd];
+        $player = $this->rooms[$key][$fd];
         $accountId = (string) ($player["accountId"] ?? "");
         $mapId = (string) ($player["mapId"] ?? "");
-        unset(self::$rooms[$key][$fd]);
-        if (count(self::$rooms[$key]) === 0) {
-            unset(self::$rooms[$key]);
+        unset($this->rooms[$key][$fd]);
+        if (count($this->rooms[$key]) === 0) {
+            unset($this->rooms[$key]);
         }
 
-        $gw = self::$gateway;
-        if ($gw === null || count(self::$rooms[$key] ?? []) === 0) {
+        $gw = $this->gw;
+        if ($gw === null || count($this->rooms[$key] ?? []) === 0) {
             return;
         }
-        foreach (self::$rooms[$key] as $otherFd => $other) {
+        foreach ($this->rooms[$key] as $otherFd => $other) {
             $gw->send((int) $otherFd, MsgId::PLAYERS, [
                 "mapId" => $mapId,
-                "t" => self::nowMs(),
+                "t" => $this->nowMs(),
                 "full" => false,
                 "players" => [],
                 "left" => [$accountId],
@@ -253,34 +320,34 @@ final class World
     }
 
     /** 断线回调入口 */
-    public static function disconnect(int $fd): void
+    public function disconnect(int $fd): void
     {
-        self::leave($fd);
+        $this->leave($fd);
     }
 
     //#endregion
 
     //#region 战斗侧访问
 
-    public static function gatewayOrNull(): ?Gateway
+    public function gatewayOrNull(): ?Gateway
     {
-        return self::$gateway;
+        return $this->gw;
     }
 
     /** 玩家所在房间键（不在任何房间返回空串） */
-    public static function roomKeyOf(int $fd): string
+    public function roomKeyOf(int $fd): string
     {
-        return self::roomOf($fd);
+        return $this->roomOf($fd);
     }
 
     /** 给房间里所有人发同一帧 */
-    public static function broadcast(string $roomKey, int $msgId, array $payload): void
+    public function broadcast(string $roomKey, int $msgId, array $payload): void
     {
-        $gw = self::$gateway;
+        $gw = $this->gw;
         if ($gw === null) {
             return;
         }
-        foreach (self::$rooms[$roomKey] ?? [] as $fd => $unused) {
+        foreach ($this->rooms[$roomKey] ?? [] as $fd => $unused) {
             $gw->send((int) $fd, $msgId, $payload);
         }
     }
@@ -291,13 +358,13 @@ final class World
      * 「全服」= 本进程持有的所有在线连接。单进程单 worker 的部署下这就是全服；
      * 拆多进程后要改成走跨进程通道（与热重载同一形状：落表 + 轮询）。
      */
-    public static function broadcastAll(int $msgId, array $payload): void
+    public function broadcastAll(int $msgId, array $payload): void
     {
-        $gw = self::$gateway;
+        $gw = $this->gw;
         if ($gw === null) {
             return;
         }
-        foreach (self::$rooms as $players) {
+        foreach ($this->rooms as $players) {
             foreach ($players as $fd => $unused) {
                 $gw->send((int) $fd, $msgId, $payload);
             }
@@ -310,7 +377,7 @@ final class World
      * 客户端对 `kills` 只做**清场 + 死亡演出**：掉落不走这条（统一由 `dropSpawn` 广播），
      * 所以 `dp` 传空数组即可 —— 服务端不会因为少发这个字段让旁观者少捡东西。
      */
-    public static function broadcastMonsterKill(
+    public function broadcastMonsterKill(
         string $roomKey,
         string $instanceId,
         string $attackerAccountId,
@@ -318,9 +385,9 @@ final class World
         int $y
     ): void {
         $meta = RoomKey::parse($roomKey);
-        self::broadcast($roomKey, MsgId::MONSTER_AI, [
+        $this->broadcast($roomKey, MsgId::MONSTER_AI, [
             "mapId" => (string) ($meta["map"] ?? ""),
-            "t" => self::nowMs(),
+            "t" => $this->nowMs(),
             "monsters" => [],
             "hits" => [],
             "casts" => [],
@@ -341,7 +408,7 @@ final class World
      * 实例会直接跳过（`if (!node) continue`，注释写着"重生广播的 world 帧会先落场"）——
      * 怪被打死时节点已经移除，只发增量等于让旁观者永远看不到它复活。
      */
-    public static function broadcastWorld(string $roomKey): void
+    public function broadcastWorld(string $roomKey): void
     {
         $meta = RoomKey::parse($roomKey);
         $zoneId = (int) ($meta["zone"] ?? 0);
@@ -350,15 +417,15 @@ final class World
         if ($zoneId <= 0 || $mapId === "") {
             return;
         }
-        $payload = self::worldPayload($roomKey, $zoneId, $mapId, $slot);
-        self::broadcast($roomKey, MsgId::WORLD, $payload);
+        $payload = $this->worldPayload($roomKey, $zoneId, $mapId, $slot);
+        $this->broadcast($roomKey, MsgId::WORLD, $payload);
     }
 
     /** 构造 WORLD 帧（进图与重生共用，避免两份形状漂移） */
-    private static function worldPayload(string $roomKey, int $zoneId, string $mapId, string $slot): array
+    private function worldPayload(string $roomKey, int $zoneId, string $mapId, string $slot): array
     {
         $monsters = [];
-        foreach (self::$monsters[$roomKey] ?? [] as $id => $one) {
+        foreach ($this->monsters[$roomKey] ?? [] as $id => $one) {
             $monsters[] = [
                 "instanceId" => (string) $id,
                 "monsterKey" => (string) ($one["monsterKey"] ?? ""),
@@ -370,7 +437,7 @@ final class World
             ];
         }
         $drops = [];
-        foreach ((new \Shared\Infra\Db\DropRepo(DbFactory::make()))->liveDrops($zoneId, $mapId, self::nowMs()) as $row) {
+        foreach ((new \Shared\Infra\Db\DropRepo(DbFactory::make()))->liveDrops($zoneId, $mapId, $this->nowMs()) as $row) {
             $expireAt = (int) ($row["expire_at"] ?? 0);
             $drops[] = [
                 "dropId" => (string) ($row["drop_id"] ?? ""),
@@ -383,7 +450,7 @@ final class World
                 "ownerAccountId" => (string) ($row["owner_account_id"] ?? ""),
                 "protectUntil" => (int) ($row["protect_until"] ?? 0),
                 "expireAt" => $expireAt,
-                "expireInMs" => max(0, $expireAt - self::nowMs()),
+                "expireInMs" => max(0, $expireAt - $this->nowMs()),
             ];
         }
         return [
@@ -398,14 +465,14 @@ final class World
     }
 
     /** 结算后写回内存血量（服务端权威；落库由调用方按节流做） */
-    public static function setHp(int $fd, int $hp): void
+    public function setHp(int $fd, int $hp): void
     {
-        $key = self::roomOf($fd);
+        $key = $this->roomOf($fd);
         if ($key === "") {
             return;
         }
-        self::$rooms[$key][$fd]["hp"] = $hp;
-        self::$dirty = true;
+        $this->rooms[$key][$fd]["hp"] = $hp;
+        $this->dirty = true;
     }
 
     /**
@@ -414,39 +481,39 @@ final class World
      * **必须同步**：施法扣蓝写的是库，内存里那份如果不动，下一次 `vitalsTick` 会拿旧的
      * （满）蓝去比较，既不会回复，5 秒后的 `saveVitals` 还会把库里刚扣掉的蓝覆盖回去。
      */
-    public static function setMp(int $fd, int $mp): void
+    public function setMp(int $fd, int $mp): void
     {
-        $key = self::roomOf($fd);
+        $key = $this->roomOf($fd);
         if ($key === "") {
             return;
         }
-        self::$rooms[$key][$fd]["mp"] = $mp;
+        $this->rooms[$key][$fd]["mp"] = $mp;
     }
 
     /** @return array 某条连接对应的玩家状态；不在房间里返回空数组 */
-    public static function playerOf(int $fd): array
+    public function playerOf(int $fd): array
     {
-        $key = self::roomOf($fd);
+        $key = $this->roomOf($fd);
         if ($key === "") {
             return [];
         }
-        return self::$rooms[$key][$fd] ?? [];
+        return $this->rooms[$key][$fd] ?? [];
     }
 
     /** @return array 房间里的某只怪（内存权威）；找不到返回空数组 */
-    public static function monsterIn(string $roomKey, string $instanceId): array
+    public function monsterIn(string $roomKey, string $instanceId): array
     {
-        return self::$monsters[$roomKey][$instanceId] ?? [];
+        return $this->monsters[$roomKey][$instanceId] ?? [];
     }
 
     /** 结算后写回内存（落库由调用方做，避免每发一次攻击都写一次盘） */
-    public static function updateMonster(string $roomKey, string $instanceId, int $hp, bool $alive): void
+    public function updateMonster(string $roomKey, string $instanceId, int $hp, bool $alive): void
     {
-        if (!isset(self::$monsters[$roomKey][$instanceId])) {
+        if (!isset($this->monsters[$roomKey][$instanceId])) {
             return;
         }
-        self::$monsters[$roomKey][$instanceId]["hp"] = $hp;
-        self::$monsters[$roomKey][$instanceId]["alive"] = $alive;
+        $this->monsters[$roomKey][$instanceId]["hp"] = $hp;
+        $this->monsters[$roomKey][$instanceId]["alive"] = $alive;
     }
 
     //#endregion
@@ -454,28 +521,28 @@ final class World
     //#region 节拍
 
     /** 100ms 一拍：有位置变化就广播增量（同一拍共用一个 `t`） */
-    public static function tick(): void
+    public function tick(): void
     {
-        self::$beats += 1;
-        if (self::$beats % 10 === 0) {
-            self::respawnDue();
-            self::sweepExpiredDrops();
+        $this->beats += 1;
+        if ($this->beats % 10 === 0) {
+            $this->respawnDue();
+            $this->sweepExpiredDrops();
         }
-        self::aiTick();
-        self::playerRespawnTick();
-        if (self::$beats % 10 === 0) {
-            self::vitalsTick();
+        $this->aiTick();
+        $this->playerRespawnTick();
+        if ($this->beats % 10 === 0) {
+            $this->vitalsTick();
         }
-        if (!self::$dirty) {
+        if (!$this->dirty) {
             return;
         }
-        self::$dirty = false;
-        $gw = self::$gateway;
+        $this->dirty = false;
+        $gw = $this->gw;
         if ($gw === null) {
             return;
         }
-        $now = self::nowMs();
-        foreach (self::$rooms as $key => $players) {
+        $now = $this->nowMs();
+        foreach ($this->rooms as $key => $players) {
             if (count($players) === 0) {
                 continue;
             }
@@ -485,7 +552,7 @@ final class World
                 break;
             }
             $mapId = (string) ($first["mapId"] ?? "");
-            $entries = self::entriesOf($key);
+            $entries = $this->entriesOf($key);
             foreach ($players as $fd => $one) {
                 $gw->send((int) $fd, MsgId::PLAYERS, [
                     "mapId" => $mapId,
@@ -508,17 +575,17 @@ final class World
      * 这一版刻意简单：**没有寻路**（直线逼近）、**没有脱战回归**（追出侦测圈就停住）、
      * **没有怪物技能**（只普攻）。够让世界"活"起来，不够当成品 —— 做分线/副本前要补。
      */
-    private static function aiTick(): void
+    private function aiTick(): void
     {
-        $gw = self::$gateway;
+        $gw = $this->gw;
         if ($gw === null) {
             return;
         }
-        $now = self::nowMs();
+        $now = $this->nowMs();
         $attackInterval = Config::getInt("ai.attack_interval_ms", 1500);
         $step = 0.1; // 一拍 = 100ms
 
-        foreach (self::$rooms as $key => $players) {
+        foreach ($this->rooms as $key => $players) {
             if (count($players) === 0) {
                 continue;
             }
@@ -527,7 +594,7 @@ final class World
             $changed = false;
             $hits = [];
 
-            foreach (self::$monsters[$key] ?? [] as $id => $monster) {
+            foreach ($this->monsters[$key] ?? [] as $id => $monster) {
                 if (!((bool) ($monster["alive"] ?? false))) {
                     continue;
                 }
@@ -548,7 +615,7 @@ final class World
                 }
                 if ($bestFd === 0 || $bestDist > (float) ($monster["detectRange"] ?? 200)) {
                     // 脱战回归：没人 / 人都跑出侦测圈 → 走回出生点（不补血，补血是玩法决定）
-                    $homeDist = self::walkBackHome($key, (string) $id);
+                    $homeDist = $this->walkBackHome($key, (string) $id);
                     if ($homeDist) {
                         $changed = true;
                     }
@@ -556,10 +623,10 @@ final class World
                 }
                 if ($bestDist > (float) self::ATTACK_RANGE) {
                     // 有碰撞数据就走 A*（绕墙），没有就直线逼近 —— 地图本来就没墙的图不该被卡住
-                    $target = self::$rooms[$key][$bestFd] ?? [];
+                    $target = $this->rooms[$key][$bestFd] ?? [];
                     $speed = (float) (int) ($monster["moveSpeed"] ?? 60);
                     $stepPx = $speed * $step;
-                    $nav = self::nav();
+                    $nav = $this->nav();
                     $next = $nav->step(
                         $mapId,
                         (int) ($monster["x"] ?? 0),
@@ -569,9 +636,9 @@ final class World
                         $stepPx
                     );
                     if ($next !== null) {
-                        self::$monsters[$key][$id]["x"] = $next[0];
-                        self::$monsters[$key][$id]["y"] = $next[1];
-                        self::$monsters[$key][$id]["mv"] = true;
+                        $this->monsters[$key][$id]["x"] = $next[0];
+                        $this->monsters[$key][$id]["y"] = $next[1];
+                        $this->monsters[$key][$id]["mv"] = true;
                         $changed = true;
                         continue;
                     }
@@ -595,24 +662,24 @@ final class World
                                 $candidateY = $tryY;
                             } else {
                                 // 两面都是墙：这一拍不动（原地等目标离开死角）
-                                self::$monsters[$key][$id]["mv"] = false;
+                                $this->monsters[$key][$id]["mv"] = false;
                                 continue;
                             }
                         }
                     }
-                    self::$monsters[$key][$id]["x"] = $candidateX;
-                    self::$monsters[$key][$id]["y"] = $candidateY;
-                    self::$monsters[$key][$id]["mv"] = true;
+                    $this->monsters[$key][$id]["x"] = $candidateX;
+                    $this->monsters[$key][$id]["y"] = $candidateY;
+                    $this->monsters[$key][$id]["mv"] = true;
                     $changed = true;
                     continue;
                 }
 
                 // 已在攻击距离内：按间隔出手
-                self::$monsters[$key][$id]["mv"] = false;
+                $this->monsters[$key][$id]["mv"] = false;
                 if ($now < (int) ($monster["nextAttackAt"] ?? 0)) {
                     continue;
                 }
-                $target = self::$rooms[$key][$bestFd] ?? [];
+                $target = $this->rooms[$key][$bestFd] ?? [];
                 if (count($target) === 0) {
                     continue;
                 }
@@ -631,13 +698,13 @@ final class World
                 if ($hp < 0) {
                     $hp = 0;
                 }
-                self::$rooms[$key][$bestFd]["hp"] = $hp;
+                $this->rooms[$key][$bestFd]["hp"] = $hp;
                 if ($hp === 0) {
-                    self::$rooms[$key][$bestFd]["dead"] = true;
-                    self::$rooms[$key][$bestFd]["respawnAt"] = $now + Config::getInt("ai.player_respawn_ms", 5000);
-                    self::persistVitals($bestFd);
+                    $this->rooms[$key][$bestFd]["dead"] = true;
+                    $this->rooms[$key][$bestFd]["respawnAt"] = $now + Config::getInt("ai.player_respawn_ms", 5000);
+                    $this->persistVitals($bestFd);
                 }
-                self::$monsters[$key][$id]["nextAttackAt"] = $now + $attackInterval;
+                $this->monsters[$key][$id]["nextAttackAt"] = $now + $attackInterval;
                 $hits[] = [
                     "i" => (string) $id,
                     "a" => (string) ($target["accountId"] ?? ""),
@@ -646,20 +713,20 @@ final class World
                     "m" => (int) ($target["maxHp"] ?? 0),
                 ];
                 $changed = true;
-                self::$dirty = true;
+                $this->dirty = true;
             }
 
-            if (!self::$dirty && !$changed && count($hits) === 0) {
+            if (!$this->dirty && !$changed && count($hits) === 0) {
                 continue;
             }
             if (count($hits) > 0) {
-                self::$dirty = true;
+                $this->dirty = true;
             }
             if (!$changed) {
                 continue;
             }
             $entries = [];
-            foreach (self::$monsters[$key] ?? [] as $id => $monster) {
+            foreach ($this->monsters[$key] ?? [] as $id => $monster) {
                 $entries[] = [
                     "i" => (string) $id,
                     "x" => (int) ($monster["x"] ?? 0),
@@ -669,7 +736,7 @@ final class World
                     "m" => (int) ($monster["maxHp"] ?? 0),
                 ];
             }
-            self::broadcast((string) $key, MsgId::MONSTER_AI, [
+            $this->broadcast((string) $key, MsgId::MONSTER_AI, [
                 "mapId" => $mapId,
                 "t" => $now,
                 "monsters" => $entries,
@@ -687,10 +754,10 @@ final class World
      * 清的是存储：每只怪 10 行，不清的话这张表只涨不跌。
      * 删完按房间广播 `dropRemove{reason:"expired"}`，让地上的节点跟着收掉。
      */
-    private static function sweepExpiredDrops(): void
+    private function sweepExpiredDrops(): void
     {
         $repo = new \Shared\Infra\Db\DropRepo(DbFactory::make());
-        $rows = $repo->expiredRows(self::nowMs(), 200);
+        $rows = $repo->expiredRows($this->nowMs(), 200);
         if (count($rows) === 0) {
             return;
         }
@@ -704,7 +771,7 @@ final class World
             $expiredIds[] = $dropId;
             // 一条一帧：清扫是低频路径（正常只有零星几件），不值得为「攒一批」写分组逻辑
             $roomKey = RoomKey::of((int) ($row["zone_id"] ?? 0), (string) ($row["map_id"] ?? ""), RoomKey::publicSlot());
-            self::broadcast($roomKey, MsgId::DROP_REMOVE, [
+            $this->broadcast($roomKey, MsgId::DROP_REMOVE, [
                 "mapId" => (string) ($row["map_id"] ?? ""),
                 "dropIds" => [$dropId],
                 "reason" => "expired",
@@ -715,14 +782,14 @@ final class World
     }
 
     /** 倒地玩家到点复活：满血 + 回到出生点（P4 简化版，参考端的复活接口带费用与选择） */
-    private static function playerRespawnTick(): void
+    private function playerRespawnTick(): void
     {
-        $now = self::nowMs();
-        $gw = self::$gateway;
+        $now = $this->nowMs();
+        $gw = $this->gw;
         if ($gw === null) {
             return;
         }
-        foreach (self::$rooms as $key => $players) {
+        foreach ($this->rooms as $key => $players) {
             foreach ($players as $fd => $player) {
                 if (!((bool) ($player["dead"] ?? false))) {
                     continue;
@@ -730,13 +797,13 @@ final class World
                 if ((int) ($player["respawnAt"] ?? 0) > $now) {
                     continue;
                 }
-                self::$rooms[$key][$fd]["dead"] = false;
-                self::$rooms[$key][$fd]["hp"] = (int) ($player["maxHp"] ?? 1);
-                self::$rooms[$key][$fd]["x"] = 0;
-                self::$rooms[$key][$fd]["y"] = 0;
-                self::$rooms[$key][$fd]["respawnAt"] = 0;
-                self::persistVitals($fd);
-                self::$dirty = true;
+                $this->rooms[$key][$fd]["dead"] = false;
+                $this->rooms[$key][$fd]["hp"] = (int) ($player["maxHp"] ?? 1);
+                $this->rooms[$key][$fd]["x"] = 0;
+                $this->rooms[$key][$fd]["y"] = 0;
+                $this->rooms[$key][$fd]["respawnAt"] = 0;
+                $this->persistVitals($fd);
+                $this->dirty = true;
             }
         }
     }
@@ -748,11 +815,11 @@ final class World
      * - 落库用 `saveVitals` 原子改两个键，**5 秒一次**：每次受击都写会把写放大做爆，
      *   而血蓝是内存权威 —— 就算这次没写进去，下一次拍还会再写。
      */
-    private static function vitalsTick(): void
+    private function vitalsTick(): void
     {
-        $now = self::nowMs();
+        $now = $this->nowMs();
         $repo = new RoleRepo(DbFactory::make());
-        foreach (self::$rooms as $key => $players) {
+        foreach ($this->rooms as $key => $players) {
             foreach ($players as $fd => $p) {
                 if ((bool) ($p["dead"] ?? false)) {
                     continue;
@@ -765,22 +832,22 @@ final class World
                     if ($hp > $maxHp) {
                         $hp = $maxHp;
                     }
-                    self::$rooms[$key][$fd]["hp"] = $hp;
-                    self::$dirty = true;
+                    $this->rooms[$key][$fd]["hp"] = $hp;
+                    $this->dirty = true;
                 }
                 // 法力按标量每秒回（`mpRecoverPerSecond`，出厂 2）——不是百分比，简单直接
                 $mp = (int) ($p["mp"] ?? 0);
                 $maxMp = (int) ($p["maxMp"] ?? 0);
-                $mpGain = self::mpRecoverPerSecond();
+                $mpGain = $this->mpRecoverPerSecond();
                 if ($mpGain > 0 && $mp < $maxMp) {
                     $mp = $mp + $mpGain;
                     if ($mp > $maxMp) {
                         $mp = $maxMp;
                     }
-                    self::$rooms[$key][$fd]["mp"] = $mp;
+                    $this->rooms[$key][$fd]["mp"] = $mp;
                 }
                 if ($now - (int) ($p["vitalsSavedAt"] ?? 0) >= 5000) {
-                    self::$rooms[$key][$fd]["vitalsSavedAt"] = $now;
+                    $this->rooms[$key][$fd]["vitalsSavedAt"] = $now;
                     $roleId = (string) ($p["roleId"] ?? "");
                     if ($roleId !== "") {
                         $repo->saveVitals($roleId, $hp, (int) ($p["mp"] ?? 0));
@@ -795,9 +862,9 @@ final class World
      *
      * @return bool 这一步是否发生了移动（调用方据此决定要不要广播）
      */
-    private static function walkBackHome(string $roomKey, string $instanceId): bool
+    private function walkBackHome(string $roomKey, string $instanceId): bool
     {
-        $monster = self::$monsters[$roomKey][$instanceId] ?? [];
+        $monster = $this->monsters[$roomKey][$instanceId] ?? [];
         if (count($monster) === 0) {
             return false;
         }
@@ -806,7 +873,7 @@ final class World
         $homeX = (int) ($monster["spawnX"] ?? $x);
         $homeY = (int) ($monster["spawnY"] ?? $y);
         if ($x === $homeX && $y === $homeY) {
-            self::$monsters[$roomKey][$instanceId]["mv"] = false;
+            $this->monsters[$roomKey][$instanceId]["mv"] = false;
             return false;
         }
         $dx = (float) ($homeX - $x);
@@ -815,42 +882,42 @@ final class World
         $speed = (float) (int) ($monster["moveSpeed"] ?? 60);
         if ($dist <= $speed * 0.1 || $dist < 1.0) {
             // 最后一小步直接落位，避免在出生点附近抖动
-            self::$monsters[$roomKey][$instanceId]["x"] = $homeX;
-            self::$monsters[$roomKey][$instanceId]["y"] = $homeY;
-            self::$monsters[$roomKey][$instanceId]["mv"] = false;
+            $this->monsters[$roomKey][$instanceId]["x"] = $homeX;
+            $this->monsters[$roomKey][$instanceId]["y"] = $homeY;
+            $this->monsters[$roomKey][$instanceId]["mv"] = false;
             return true;
         }
-        self::$monsters[$roomKey][$instanceId]["x"] = (int) round($x + $dx / $dist * $speed * 0.1);
-        self::$monsters[$roomKey][$instanceId]["y"] = (int) round($y + $dy / $dist * $speed * 0.1);
-        self::$monsters[$roomKey][$instanceId]["mv"] = true;
+        $this->monsters[$roomKey][$instanceId]["x"] = (int) round($x + $dx / $dist * $speed * 0.1);
+        $this->monsters[$roomKey][$instanceId]["y"] = (int) round($y + $dy / $dist * $speed * 0.1);
+        $this->monsters[$roomKey][$instanceId]["mv"] = true;
         return true;
     }
 
     /** 寻路网格（进程内缓存整张图的栅格化结果） */
-    private static function nav(): \Shared\Domain\NavGrid
+    private function nav(): \Shared\Domain\NavGrid
     {
-        if (self::$navGrid === null) {
-            self::$navGrid = new \Shared\Domain\NavGrid(DbFactory::make());
+        if ($this->navGrid === null) {
+            $this->navGrid = new \Shared\Domain\NavGrid(DbFactory::make());
         }
-        return self::$navGrid;
+        return $this->navGrid;
     }
 
     /** 每秒回蓝量（`growth_scalars.mpRecoverPerSecond`，进程内读一次） */
-    private static function mpRecoverPerSecond(): int
+    private function mpRecoverPerSecond(): int
     {
-        if (self::$mpRecover >= 0) {
-            return self::$mpRecover;
+        if ($this->mpRecover >= 0) {
+            return $this->mpRecover;
         }
         $row = DbFactory::make()->first("SELECT value FROM growth_scalars WHERE `key` = 'mpRecoverPerSecond'");
         $value = count($row) === 0 ? 0 : (int) ($row["value"] ?? 0);
-        self::$mpRecover = $value > 0 ? $value : 0;
-        return self::$mpRecover;
+        $this->mpRecover = $value > 0 ? $value : 0;
+        return $this->mpRecover;
     }
 
     /** 立即落一次血蓝（死亡 / 复活这种关键时刻不能等 5 秒的节流） */
-    private static function persistVitals(int $fd): void
+    private function persistVitals(int $fd): void
     {
-        $player = self::playerOf($fd);
+        $player = $this->playerOf($fd);
         if (count($player) === 0) {
             return;
         }
@@ -866,9 +933,9 @@ final class World
     }
 
     /** 怪物静态数值（移动/侦测/攻击），进程内缓存 */
-    private static function statsOf(string $monsterKey): array
+    private function statsOf(string $monsterKey): array
     {
-        $hit = self::$monsterStatic[$monsterKey] ?? null;
+        $hit = $this->monsterStatic[$monsterKey] ?? null;
         if ($hit !== null) {
             return $hit;
         }
@@ -889,12 +956,12 @@ final class World
         if ($stats["detectRange"] <= 0) {
             $stats["detectRange"] = 200;
         }
-        self::$monsterStatic[$monsterKey] = $stats;
+        $this->monsterStatic[$monsterKey] = $stats;
         return $stats;
     }
 
     /** 玩家物防均值（受击减伤用；算不出按 0） */
-    private static function defenseOf(array $data): int
+    private function defenseOf(array $data): int
     {
         $range = $data["physicalDefense"] ?? null;
         if (!is_array($range) || count($range) < 2) {
@@ -904,9 +971,9 @@ final class World
     }
 
     /** 到点重生（1s 一次）：库里到点的实例复活，内存里同步改回满血 */
-    private static function respawnDue(): void
+    private function respawnDue(): void
     {
-        $due = (new \Shared\Infra\Db\CombatRepo(DbFactory::make()))->dueRespawns(self::nowMs());
+        $due = (new \Shared\Infra\Db\CombatRepo(DbFactory::make()))->dueRespawns($this->nowMs());
         if (count($due) === 0) {
             return;
         }
@@ -916,10 +983,10 @@ final class World
             $instanceId = (string) ($row["instance_id"] ?? "");
             $maxHp = (int) ($row["max_hp"] ?? 0);
             $repo->reviveMonster($instanceId, $maxHp);
-            foreach (self::$monsters as $key => $list) {
+            foreach ($this->monsters as $key => $list) {
                 if (isset($list[$instanceId])) {
-                    self::$monsters[$key][$instanceId]["hp"] = $maxHp;
-                    self::$monsters[$key][$instanceId]["alive"] = true;
+                    $this->monsters[$key][$instanceId]["hp"] = $maxHp;
+                    $this->monsters[$key][$instanceId]["alive"] = true;
                     $touchedRooms[$key] = true;
                 }
             }
@@ -927,16 +994,16 @@ final class World
         // 重生必须重推 WORLD：客户端的 AI 增量对"本地不存在的实例"直接跳过，
         // 只发增量等于让旁观者永远看不到复活
         foreach ($touchedRooms as $key => $unused) {
-            self::broadcastWorld((string) $key);
+            $this->broadcastWorld((string) $key);
         }
         Logger::info("monsters respawned", ["count" => count($due)]);
     }
 
     /** @return array 该房间的在线玩家（缩写字段，与客户端 PlayerEntry 一致） */
-    private static function entriesOf(string $key): array
+    private function entriesOf(string $key): array
     {
         $out = [];
-        foreach (self::$rooms[$key] ?? [] as $player) {
+        foreach ($this->rooms[$key] ?? [] as $player) {
             $out[] = [
                 "a" => (string) ($player["accountId"] ?? ""),
                 "n" => (string) ($player["name"] ?? ""),
@@ -960,9 +1027,9 @@ final class World
         return $out;
     }
 
-    private static function roomOf(int $fd): string
+    private function roomOf(int $fd): string
     {
-        foreach (self::$rooms as $key => $players) {
+        foreach ($this->rooms as $key => $players) {
             if (isset($players[$fd])) {
                 return (string) $key;
             }
@@ -971,7 +1038,7 @@ final class World
     }
 
     /** @return array 角色存档（JSON 文本解出来） */
-    private static function roleData(array $role): array
+    private function roleData(array $role): array
     {
         $raw = (string) ($role["data"] ?? "");
         if ($raw === "") {
@@ -981,7 +1048,7 @@ final class World
         return is_array($decoded) ? $decoded : [];
     }
 
-    private static function nowMs(): int
+    private function nowMs(): int
     {
         return (int) (microtime(true) * 1000.0);
     }

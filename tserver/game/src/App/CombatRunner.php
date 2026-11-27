@@ -24,25 +24,32 @@ use TSF\Kernel\Logger;
  * - 怪物死亡**只通知出手者**（`settle.killed`）：其他玩家看不到这只怪消失（缺 `MONSTER_AI` 广播）。
  * - 掉落没接（`PICK`/`PICKED`/`DROP_SPAWN` 是下一刀）。
  */
-final class Combat
+final class CombatRunner
 {
+    /** 世界状态由 WorldService 持有：runner 只借用，不复制 */
+    private WorldService $world;
+
+    public function __construct(WorldService $world)
+    {
+        $this->world = $world;
+    }
     /** 距离闸的余量（与参考端 `jitterPx` 同值：24px，抵消两端移动插值的抖动） */
     private const CAST_JITTER = 24.0;
 
     /** @var array<string, int> `角色id|技能id` → 冷却结束时刻（内存态，重启即清） */
-    private static array $cooldowns = [];
+    private array $cooldowns = [];
 
     /** 两点距离（世界坐标） */
-    private static function distanceOf(int $ax, int $ay, int $bx, int $by): float
+    private function distanceOf(int $ax, int $ay, int $bx, int $by): float
     {
         $dx = (float) ($ax - $bx);
         $dy = (float) ($ay - $by);
         return sqrt($dx * $dx + $dy * $dy);
     }
 
-    public static function cast(int $fd, int $uid, array $data): void
+    public function cast(int $fd, int $uid, array $data): void
     {
-        $gw = World::gatewayOrNull();
+        $gw = $this->world->gatewayOrNull();
         if ($gw === null) {
             return;
         }
@@ -59,23 +66,23 @@ final class Combat
             return;
         }
 
-        $roomKey = World::roomKeyOf($fd);
+        $roomKey = $this->world->roomKeyOf($fd);
         if ($roomKey === "") {
-            self::fail($gw, $fd, $castId, "not-in-world", "还没进图");
+            $this->fail($gw, $fd, $castId, "not-in-world", "还没进图");
             return;
         }
-        $player = World::playerOf($fd);
+        $player = $this->world->playerOf($fd);
         if ((bool) ($player["dead"] ?? false)) {
-            self::fail($gw, $fd, $castId, "dead", "你已倒地，等待复活");
+            $this->fail($gw, $fd, $castId, "dead", "你已倒地，等待复活");
             return;
         }
-        $monster = World::monsterIn($roomKey, $targetId);
+        $monster = $this->world->monsterIn($roomKey, $targetId);
         if (count($monster) === 0) {
-            self::fail($gw, $fd, $castId, "target-missing", "目标不存在");
+            $this->fail($gw, $fd, $castId, "target-missing", "目标不存在");
             return;
         }
         if (!((bool) ($monster["alive"] ?? false))) {
-            self::fail($gw, $fd, $castId, "target-dead", "目标已死亡");
+            $this->fail($gw, $fd, $castId, "target-dead", "目标已死亡");
             return;
         }
 
@@ -83,14 +90,14 @@ final class Combat
         $repo = new CombatRepo($db);
         $skill = $repo->skill($skillId);
         if (count($skill) === 0) {
-            self::fail($gw, $fd, $castId, "unknown-skill", "技能不存在");
+            $this->fail($gw, $fd, $castId, "unknown-skill", "技能不存在");
             return;
         }
 
         // ---- 距离闸（与客户端 canAttackTarget 同一式）：distance<=0 = 不限距离 ----
         $skillDistance = (int) ($skill["distance"] ?? 0);
         if ($skillDistance > 0) {
-            $gap = self::distanceOf(
+            $gap = $this->distanceOf(
                 (int) ($player["x"] ?? 0),
                 (int) ($player["y"] ?? 0),
                 (int) ($monster["x"] ?? 0),
@@ -98,7 +105,7 @@ final class Combat
             );
             $allow = (float) max(1, $skillDistance) + self::CAST_JITTER;
             if ($gap > $allow) {
-                self::fail(
+                $this->fail(
                     $gw,
                     $fd,
                     $castId,
@@ -112,11 +119,11 @@ final class Combat
         // ---- 冷却闸（`skills.cooldown` 单位是**秒**，客户端提示文案也按秒显示）----
         $roleKey = (string) ($player["roleId"] ?? "");
         $cooldownSeconds = (int) ($skill["cooldown"] ?? 0);
-        $nowMs = self::nowMs();
+        $nowMs = $this->nowMs();
         $cooldownUntil = 0;
         if ($cooldownSeconds > 0 && $roleKey !== "") {
             $slot = $roleKey . "|" . $skillId;
-            $ready = (int) (self::$cooldowns[$slot] ?? 0);
+            $ready = (int) ($this->cooldowns[$slot] ?? 0);
             if ($nowMs < $ready) {
                 $gw->send($fd, MsgId::SETTLE, [
                     "castId" => $castId,
@@ -128,7 +135,7 @@ final class Combat
                 return;
             }
             $cooldownUntil = $nowMs + $cooldownSeconds * 1000;
-            self::$cooldowns[$slot] = $cooldownUntil;
+            $this->cooldowns[$slot] = $cooldownUntil;
         }
 
         // 倍率的等级在下面读到存档才知道（`data.skills`），这里先占位
@@ -141,7 +148,7 @@ final class Combat
         // ---- 蓝耗闸：先扣再结算（扣不动就不出手，避免"白打一发不花钱"）----
         $roles = new \Shared\Infra\Db\RoleRepo($db);
         $roleRow = $roleKey === "" ? [] : $roles->byId($roleKey);
-        $roleData = self::decodeData((string) ($roleRow["data"] ?? ""));
+        $roleData = $this->decodeData((string) ($roleRow["data"] ?? ""));
         // 技能等级取存档里的（客户端不能自己报等级；升到几级就打几档倍率）
         $skillLevel = 1;
         $learned = $roleData["skills"] ?? null;
@@ -149,15 +156,15 @@ final class Combat
             $skillLevel = (int) $learned[$skillId];
         } else {
             // 没学会的技能不给打（否则"解锁前就能用"等于把技能线废掉）
-            self::fail($gw, $fd, $castId, "skill-locked", "还没学会这个技能");
+            $this->fail($gw, $fd, $castId, "skill-locked", "还没学会这个技能");
             return;
         }
-        $rate = self::rateOf($skill, $skillLevel);
+        $rate = $this->rateOf($skill, $skillLevel);
         $mpCost = (int) ($skill["mp_cost"] ?? 0);
         if ($mpCost > 0) {
             $mp = (int) ($roleData["mp"] ?? 0);
             if ($mp < $mpCost) {
-                self::fail($gw, $fd, $castId, "no-mp", "法力不足（需要 " . $mpCost . "，当前 " . $mp . "）");
+                $this->fail($gw, $fd, $castId, "no-mp", "法力不足（需要 " . $mpCost . "，当前 " . $mp . "）");
                 return;
             }
             $roleData["mp"] = $mp - $mpCost;
@@ -165,11 +172,11 @@ final class Combat
             $charged = is_string($json) && count($roleRow) > 0
                 && $roles->save($roleKey, $json, (int) ($roleRow["revision"] ?? 0), (int) ($roleRow["level"] ?? 1));
             if (!$charged) {
-                self::fail($gw, $fd, $castId, "busy", "存档正在更新，请再试一次");
+                $this->fail($gw, $fd, $castId, "busy", "存档正在更新，请再试一次");
                 return;
             }
             // 内存那份也要跟着扣：不然自然回复会按旧的满蓝算，5 秒后的落库还会把扣掉的蓝改回去
-            World::setMp($fd, (int) $roleData["mp"]);
+            $this->world->setMp($fd, (int) $roleData["mp"]);
             // 蓝量变化要让客户端立刻跟上（帧里不带 mp 的话面板会停在旧值）
             $gw->send($fd, MsgId::ROLE_UPDATE, [
                 "level" => (int) ($roleRow["level"] ?? 1),
@@ -190,10 +197,10 @@ final class Combat
         }
 
         // ---- 伤害：压制乘在扣防之前，暴击在最后（与参考端 `rollCastDamage` 同序）----
-        $attack = self::attackPowerOf($roleData);
+        $attack = $this->attackPowerOf($roleData);
         $roleLevel = (int) ($roleRow["level"] ?? 1);
         $monsterLevel = (int) ($stats["level"] ?? 1);
-        $suppression = self::suppressionOf($roleLevel, $monsterLevel, $db);
+        $suppression = $this->suppressionOf($roleLevel, $monsterLevel, $db);
         $base = (int) round($attack * $rate * $suppression) - $defRoll;
         if ($base < 0) {
             $base = 0;
@@ -202,9 +209,9 @@ final class Combat
         $critical = false;
         $suppressed = $suppression < 1.0;
         if ($base > 0) {
-            $critRate = self::critRateOf($skill, $roleData, $db);
+            $critRate = $this->critRateOf($skill, $roleData, $db);
             if ($critRate > 0.0 && (random_int(0, 10000) / 10000.0) < $critRate) {
-                $critDamage = self::critDamageOf($db);
+                $critDamage = $this->critDamageOf($db);
                 $damage = (int) round($base * $critDamage);
                 $critical = true;
             }
@@ -217,9 +224,9 @@ final class Combat
         }
         $killed = $hp <= 0;
 
-        World::updateMonster($roomKey, $targetId, $hp, !$killed);
+        $this->world->updateMonster($roomKey, $targetId, $hp, !$killed);
 
-        $now = self::nowMs();
+        $now = $this->nowMs();
         $respawnMs = Config::getInt("combat.respawn_ms", 30000);
         $repo->saveMonsterState($targetId, $hp, !$killed, $killed ? $now : 0, $killed ? $now + $respawnMs : 0);
 
@@ -247,11 +254,11 @@ final class Combat
 
         if ($killed) {
             // 掉落：按 monster_drops 掷，落 world_drops 并广播 dropSpawn
-            $attacker = World::playerOf($fd);
+            $attacker = $this->world->playerOf($fd);
             $killedMonster = $monster;
             $killedMonster["hp"] = 0;
             $killedMonster["alive"] = false;
-            Drop::onKill(
+            $this->world->dropRunner()->onKill(
                 $roomKey,
                 $killedMonster,
                 [
@@ -264,7 +271,7 @@ final class Combat
             );
 
             // 别人也要看到这只怪死了（清场 + 死亡演出）；掉落统一走 dropSpawn
-            World::broadcastMonsterKill(
+            $this->world->broadcastMonsterKill(
                 $roomKey,
                 $targetId,
                 (string) ($attacker["accountId"] ?? ""),
@@ -273,7 +280,7 @@ final class Combat
             );
 
             // 经验与升级：服务端唯一能给经验的地方（客户端那条路已在存档层收权）
-            self::grantExp($gw, $fd, $db, (string) ($attacker["roleId"] ?? ""), (int) ($stats["level"] ?? 1), $roomKey);
+            $this->grantExp($gw, $fd, $db, (string) ($attacker["roleId"] ?? ""), (int) ($stats["level"] ?? 1), $roomKey);
 
             Logger::info("monster killed", [
                 "target" => $targetId,
@@ -289,7 +296,7 @@ final class Combat
      * `damage_coefficients` 是 JSON 数组（按等级 1..N），本阶段客户端不传等级，
      * 统一按 1 级算；普攻 1000 的 1 级倍率是 1，所以「普攻 = 攻击力 - 防御/2」。
      */
-    private static function rateOf(array $skill, int $level): float
+    private function rateOf(array $skill, int $level): float
     {
         $raw = (string) ($skill["damage_coefficients"] ?? "");
         if ($raw === "") {
@@ -320,7 +327,7 @@ final class Combat
      * 帧里带 `combat`（客户端 `dispatchRoleUpdate` 用它判帧有效）：属性重算还没做，
      * 所以沿用存档里的值 —— **不要**在这里发 0，那会把客户端面板的战斗力清零。
      */
-    private static function grantExp(
+    private function grantExp(
         \TSF\Gateway\Gateway $gw,
         int $fd,
         \TSF\Db\Db $db,
@@ -381,7 +388,7 @@ final class Combat
      * 属性由服务端算（`Attributes`），这里读的是**服务端写进存档的那份**；
      * 读不到（老档 / 等级超曲线）才退回配置里的 `combat.base_attack` 兜底。
      */
-    private static function attackPowerOf(array $roleData): float
+    private function attackPowerOf(array $roleData): float
     {
         $range = $roleData["physicalAttack"] ?? null;
         if (is_array($range) && count($range) >= 2) {
@@ -399,7 +406,7 @@ final class Combat
      * 打同级或低级怪恒为 1（连配置都不读）。系数读 `growth_scalars.levelGapSuppressPerLevel`，
      * 缺行按 0（= 不压制）——「悄悄用一个常数」会让运营改不动它。
      */
-    private static function suppressionOf(int $roleLevel, int $monsterLevel, \TSF\Db\Db $db): float
+    private function suppressionOf(int $roleLevel, int $monsterLevel, \TSF\Db\Db $db): float
     {
         $gap = $monsterLevel - $roleLevel;
         if ($gap <= 0) {
@@ -419,7 +426,7 @@ final class Combat
      *
      * 全部按「百分比 / 100」收成 0~1；读不到就是 0（新号不暴击是出厂口径）。
      */
-    private static function critRateOf(array $skill, array $roleData, \TSF\Db\Db $db): float
+    private function critRateOf(array $skill, array $roleData, \TSF\Db\Db $db): float
     {
         $rate = (float) (int) ($skill["crit_rate"] ?? 0) / 100.0;
         $row = $db->first("SELECT value FROM growth_scalars WHERE `key` = 'critRate'");
@@ -440,7 +447,7 @@ final class Combat
     }
 
     /** 暴击倍率（`skills.crit_damage` 优先，其次成长标量，最后 1.5） */
-    private static function critDamageOf(\TSF\Db\Db $db, array $skill = []): float
+    private function critDamageOf(\TSF\Db\Db $db, array $skill = []): float
     {
         $fromSkill = (float) ($skill["crit_damage"] ?? 0.0);
         if ($fromSkill > 1.0) {
@@ -452,7 +459,7 @@ final class Combat
     }
 
     /** @return array 角色存档（JSON 文本解出来） */
-    private static function decodeData(string $raw): array
+    private function decodeData(string $raw): array
     {
         if ($raw === "") {
             return [];
@@ -461,7 +468,7 @@ final class Combat
         return is_array($decoded) ? $decoded : [];
     }
 
-    private static function fail(\TSF\Gateway\Gateway $gw, int $fd, int $castId, string $code, string $message): void
+    private function fail(\TSF\Gateway\Gateway $gw, int $fd, int $castId, string $code, string $message): void
     {
         $gw->send($fd, MsgId::SETTLE, [
             "castId" => $castId,
@@ -471,7 +478,7 @@ final class Combat
         ]);
     }
 
-    private static function nowMs(): int
+    private function nowMs(): int
     {
         return (int) (microtime(true) * 1000.0);
     }

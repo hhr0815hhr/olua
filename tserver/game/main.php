@@ -1,6 +1,8 @@
 <?php
 
-use App\World;
+use App\WorldService;
+use Shared\Protocol\SvcCmd;
+use TSF\Service\Scheduler;
 use Shared\Protocol\MsgId;
 use TSF\Gateway\Gateway;
 use TSF\Gateway\RateLimiter;
@@ -43,41 +45,18 @@ function main(): void
 
     $sessions = new SessionManager($cfg->heartbeatSec);
     $auth = new TokenAuth($cfg->authTokens, $cfg->authSecret);
-    $limiter = new RateLimiter($cfg->ratePerSec, $cfg->rateBurst);
+    $gw = buildGateway($cfg, $server, $proto, $sessions, $auth);
 
-    $codec = null;
-    if ($proto->payloadName() !== "raw") {
-        $codec = $proto->payload();
-    }
+    // 世界是一个 Service（actor）：状态、定时器、规则都在它里面，handler 只投递消息
+    $world = spawnWorldService($gw);
+    registerHandlers($gw, $server, $sessions, $auth, $world);
 
-    $gw = new Gateway(
-        $server,
-        $sessions,
-        $auth,
-        $limiter,
-        $cfg->heartbeatSec,
-        1000,
-        $cfg->requireAuth,
-        $codec
-    );
-    $gw->setSendFailLimit($cfg->sendFailLimit);
-
-    registerHandlers($gw, $server, $sessions, $auth);
-    World::setGateway($gw);
-    $gw->onDisconnect(function (int $fd, int $uid): void {
-        World::disconnect($fd);
+    $gw->onDisconnect(function (int $fd, int $uid) use ($world): void {
+        Scheduler::instance()->deliverAs(0, $world, SvcCmd::DISCONNECT, ["fd" => $fd]);
         Logger::info("conn closed", ["fd" => $fd, "uid" => $uid]);
     });
 
     $gw->boot();
-
-    // 世界节拍：100ms 一拍（在场广播）。放在 workerStart 里 —— Service/定时器要在 worker 内才跑得起来。
-    $server->onWorkerStart(function (int $workerId): void {
-        \Swoole\Timer::tick(100, function (int $timerId): void {
-            World::tick();
-        });
-        Logger::info("game worker started", ["worker" => $workerId]);
-    });
     Logger::info("game ready", [
         "host" => $cfg->host,
         "port" => $cfg->port,
@@ -87,6 +66,42 @@ function main(): void
         "heartbeat_sec" => $cfg->heartbeatSec,
     ]);
     $server->start();
+}
+
+/**
+ * 会话 / 鉴权 / 限流 / 帧编码 —— 装配一处，main 只串联。
+ */
+function buildGateway(AppConfig $cfg, Server $server, ProtocolStack $proto, SessionManager $sessions, TokenAuth $auth): Gateway
+{
+    $codec = null;
+    if ($proto->payloadName() !== "raw") {
+        $codec = $proto->payload();
+    }
+    $gw = new Gateway(
+        $server,
+        $sessions,
+        $auth,
+        new RateLimiter($cfg->ratePerSec, $cfg->rateBurst),
+        $cfg->heartbeatSec,
+        1000,
+        $cfg->requireAuth,
+        $codec
+    );
+    $gw->setSendFailLimit($cfg->sendFailLimit);
+    return $gw;
+}
+
+/**
+ * 起世界 Service，返回它的地址。
+ *
+ * 持 Gateway 是为了自己回包：业务逻辑不能写进 handler 闭包（闭包没有成员变量，
+ * 房间表、定时器、缓存都没地方放）。
+ */
+function spawnWorldService(Gateway $gw): int
+{
+    return Scheduler::instance()->spawnOf(function () use ($gw): Service {
+        return new WorldService($gw);
+    });
 }
 
 function buildProtocol(AppConfig $cfg): ProtocolStack
@@ -102,7 +117,7 @@ function buildServer(AppConfig $cfg, ProtocolStack $proto): Server
     return ServerFactory::make($cfg->transport, $cfg->host, $cfg->port, $proto->frame(), $opts);
 }
 
-function registerHandlers(Gateway $gw, Server $server, SessionManager $sessions, TokenAuth $auth): void
+function registerHandlers(Gateway $gw, Server $server, SessionManager $sessions, TokenAuth $auth, int $world): void
 {
     // ---- 握手：验票 → 绑会话 → 顶号 → 回 AUTH_OK ----
     $gw->on(MsgId::AUTH_REQ, function (int $fd, int $uid, string|array|object $data) use ($gw, $server, $sessions, $auth): void {
@@ -147,7 +162,7 @@ function registerHandlers(Gateway $gw, Server $server, SessionManager $sessions,
     });
 
     // ---- 世界与在场（P3）----
-    $gw->on(MsgId::WORLD_JOIN, function (int $fd, int $uid, string|array|object $data) use ($gw): void {
+    $gw->on(MsgId::WORLD_JOIN, function (int $fd, int $uid, string|array|object $data) use ($gw, $world): void {
         if ($uid <= 0) {
             $gw->send($fd, Msg::ERR, ["message" => "未登录"]);
             return;
@@ -160,37 +175,41 @@ function registerHandlers(Gateway $gw, Server $server, SessionManager $sessions,
             $gw->send($fd, Msg::ERR, ["message" => "缺少 mapId"]);
             return;
         }
-        World::join($fd, $uid, $mapId);
+        Scheduler::instance()->deliverAs(0, $world, SvcCmd::JOIN, ["fd" => $fd, "uid" => $uid, "mapId" => $mapId]);
     });
 
     // 位置上报（4Hz）：只更新状态，广播交给 100ms tick
-    $gw->on(MsgId::POS, function (int $fd, int $uid, string|array|object $data) use ($gw): void {
+    $gw->on(MsgId::POS, function (int $fd, int $uid, string|array|object $data) use ($gw, $world): void {
         if ($uid <= 0 || !is_array($data)) {
             return;
         }
-        World::move(
-            $fd,
-            (string) ($data["mapId"] ?? ""),
-            (int) ($data["x"] ?? 0),
-            (int) ($data["y"] ?? 0),
-            (bool) ($data["moving"] ?? false)
-        );
+        Scheduler::instance()->deliverAs(0, $world, SvcCmd::MOVE, [
+            "fd" => $fd,
+            "mapId" => (string) ($data["mapId"] ?? ""),
+            "x" => (int) ($data["x"] ?? 0),
+            "y" => (int) ($data["y"] ?? 0),
+            "moving" => (bool) ($data["moving"] ?? false),
+        ]);
     });
 
     // ---- 战斗（P4 第一刀）：CAST → 服务端结算 → SETTLE ----
-    $gw->on(MsgId::CAST, function (int $fd, int $uid, string|array|object $data) use ($gw): void {
+    $gw->on(MsgId::CAST, function (int $fd, int $uid, string|array|object $data) use ($gw, $world): void {
         if (!is_array($data)) {
             return;
         }
-        \App\Combat::cast($fd, $uid, $data);
+        Scheduler::instance()->deliverAs(0, $world, SvcCmd::CAST, ["fd" => $fd, "uid" => $uid, "cast" => $data]);
     });
 
     // ---- 拾取：PICK → 入包（服务端算落点）→ PICKED + DROP_REMOVE ----
-    $gw->on(MsgId::PICK, function (int $fd, int $uid, string|array|object $data) use ($gw): void {
+    $gw->on(MsgId::PICK, function (int $fd, int $uid, string|array|object $data) use ($gw, $world): void {
         if (!is_array($data)) {
             return;
         }
-        \App\Drop::pick($fd, $uid, (string) ($data["dropId"] ?? ""));
+        Scheduler::instance()->deliverAs(0, $world, SvcCmd::PICK, [
+            "fd" => $fd,
+            "uid" => $uid,
+            "dropId" => (string) ($data["dropId"] ?? ""),
+        ]);
     });
 
     // ---- 连通性自检（开发期用）----
