@@ -1,0 +1,50 @@
+{
+    "app": {
+        "name": "game"
+    },
+    "log": {
+        "level": "debug",
+        "file": "/app/game/var/log/app.log"
+    },
+    "protocol": {
+        "frame": "native",
+        "payload": "json"
+    },
+    "server": {
+        "host": "0.0.0.0",
+        "port": 3201,
+        "transport": "ws",
+        "worker_num": 1,
+        "max_conn": 20000,
+        "nodelay": true,
+        "gateway": true,
+        "heartbeat_sec": 90,
+        "rate_per_sec": 80,
+        "rate_burst": 160,
+        "send_fail_limit": 50,
+        "max_frame": 4194304,
+        "auth": {
+            "require": false,
+            "secret": "dev-tsf-secret-change-me",
+            "tokens": {}
+        }
+    },
+    "db": {
+        "dsn": "mysql:host=host.docker.internal;port=3307;dbname=olua_ts;charset=utf8mb4",
+        "user": "root",
+        "pass": "olua"
+    },
+    "combat": {
+        "base_attack": 50,
+        "respawn_ms": 30000
+    },
+    "drop": {
+        "protect_ms": 5000,
+        "ttl_ms": 60000,
+        "scatter_radius": 24
+    },
+    "ai": {
+        "attack_interval_ms": 1500,
+        "player_respawn_ms": 5000
+    }
+}

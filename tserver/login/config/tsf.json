@@ -1,0 +1,23 @@
+{
+    "app": {
+        "name": "login"
+    },
+    "log": {
+        "level": "debug",
+        "file": "/app/login/var/log/app.log"
+    },
+    "login": {
+        "host": "0.0.0.0",
+        "port": 3200,
+        "secret": "dev-tsf-secret-change-me",
+        "dev_mode": true,
+        "token_ttl": 30,
+        "jwt_ttl": 7200,
+        "gateway": "127.0.0.1:3201"
+    },
+    "db": {
+        "dsn": "mysql:host=host.docker.internal;port=3307;dbname=olua_ts;charset=utf8mb4",
+        "user": "root",
+        "pass": "olua"
+    }
+}

@@ -1,0 +1,13 @@
+vendor/
+var/
+*/var/
+*.log
+.DS_Store
+
+# 编译产物（可执行文件）—— 由 `tsf build` 生成，不入库
+login/login
+game/game
+admin/admin
+
+# 工具链生成的编译清单：内含绝对路径与 build-dir，换台机器就失效
+*/project.yml

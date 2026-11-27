@@ -1,0 +1,66 @@
+{
+    "_readme": [
+        "This file locks the dependencies of your project to a known state",
+        "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
+        "This file is @generated automatically"
+    ],
+    "content-hash": "827a2b7d39e23288049624e39a224430",
+    "packages": [
+        {
+            "name": "hhr0815hhr/tsf",
+            "version": "0.17.0",
+            "source": {
+                "type": "git",
+                "url": "https://github.com/hhr0815hhr/tsf.git",
+                "reference": "62df97002d10589a998c268c3c187140d772bdcb"
+            },
+            "dist": {
+                "type": "zip",
+                "url": "https://api.github.com/repos/hhr0815hhr/tsf/zipball/62df97002d10589a998c268c3c187140d772bdcb",
+                "reference": "62df97002d10589a998c268c3c187140d772bdcb",
+                "shasum": ""
+            },
+            "require": {
+                "ext-swoole": ">=6.0",
+                "php": ">=8.5"
+            },
+            "require-dev": {
+                "swoole/ide-helper": "~6.2.3"
+            },
+            "bin": [
+                "bin/tsf"
+            ],
+            "type": "library",
+            "autoload": {
+                "psr-4": {
+                    "TSF\\": "src/"
+                }
+            },
+            "notification-url": "https://packagist.org/downloads/",
+            "license": [
+                "MIT"
+            ],
+            "authors": [
+                {
+                    "name": "hhr0815hhr"
+                }
+            ],
+            "description": "TSF — TypePHP Server Framework：用 TypePHP(AOT) + PHP 构建高性能游戏服务器",
+            "support": {
+                "issues": "https://github.com/hhr0815hhr/tsf/issues",
+                "source": "https://github.com/hhr0815hhr/tsf/tree/v0.17.0"
+            },
+            "time": "2026-11-26T09:50:49+00:00",
+            "published-time": "2026-11-26T09:51:05+00:00"
+        }
+    ],
+    "packages-dev": [],
+    "aliases": [],
+    "minimum-stability": "stable",
+    "stability-flags": {},
+    "prefer-stable": false,
+    "prefer-lowest": false,
+    "platform": {},
+    "platform-dev": {},
+    "plugin-api-version": "2.11.0"
+}

@@ -1,0 +1,10 @@
+{
+    "name": "login",
+    "packages": [
+        "http",
+        "db"
+    ],
+    "sources": [
+        "../shared/src"
+    ]
+}

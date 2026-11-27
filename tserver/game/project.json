@@ -1,0 +1,13 @@
+{
+    "name": "game",
+    "packages": [
+        "db",
+        "aoi",
+        "entity",
+        "room",
+        "schedule"
+    ],
+    "sources": [
+        "../shared/src"
+    ]
+}
