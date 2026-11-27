@@ -533,11 +533,11 @@ async function expectFailure(action) {
   );
   const diagnosticsRealtimeSource = read(FILE.realtimeClient);
   check(
-    /this\.pingSentAt = Date\.now\(\);/.test(diagnosticsRealtimeSource) && /frame\.type === "pong"/.test(diagnosticsRealtimeSource),
+    /this\.pingSentAt = Date\.now\(\);/.test(diagnosticsRealtimeSource) && /msgId === MsgId\.HEARTBEAT_ACK/.test(diagnosticsRealtimeSource),
     "ping 一律记发出时刻（#769 起时钟校准也要它；RTT 入账仍被 noteRtt 的诊断开关挡着，关着就空操作）",
   );
   check(
-    /ServerClock\.sync\(data\.serverTime, this\.pingSentAt\)/.test(diagnosticsRealtimeSource),
+    /ServerClock\.sync\(serverTime, this\.pingSentAt\)/.test(diagnosticsRealtimeSource),
     "pong 的服务端时刻用来细校准时钟（#769：扣掉半程时延；welcome 那次只能算粗的）",
   );
   check(

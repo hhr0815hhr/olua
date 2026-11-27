@@ -141,11 +141,11 @@ try {
   check(!!dispatchLeave && /if \(!this\.onEntityLeave\) return;/.test(dispatchLeave), "dispatchEntityLeave 没接线时静默返回");
 
   check(
-    /frame\.type === "entityEnter"[\s\S]{0,180}CombatChannel\.dispatchEntityEnter\(frame\.data\)/.test(realtimeSrc),
+    /case MsgId\.ENTITY_ENTER:[\s\S]{0,120}CombatChannel\.dispatchEntityEnter\(data\)/.test(realtimeSrc),
     "RealtimeClient 把 entityEnter 路由到 dispatchEntityEnter",
   );
   check(
-    /frame\.type === "entityLeave"[\s\S]{0,180}CombatChannel\.dispatchEntityLeave\(frame\.data\)/.test(realtimeSrc),
+    /case MsgId\.ENTITY_LEAVE:[\s\S]{0,120}CombatChannel\.dispatchEntityLeave\(data\)/.test(realtimeSrc),
     "RealtimeClient 把 entityLeave 路由到 dispatchEntityLeave",
   );
 

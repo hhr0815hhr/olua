@@ -31,8 +31,19 @@
  */
 export const DEV_MODE = true;
 
-/** 开发模式连的服务端端口（与服务端 `server/.env` 的 PORT 默认值一致） */
-const DEV_PORT = 3100;
+/**
+ * 开发模式连的两个端口（tserver：login HTTP / game WS）
+ *
+ * `tserver/` 是独立并行的第三套服务端（TSF 重构），三服务分工：
+ *   login :3200 HTTP   game :3201 WS   admin :3202 HTTP
+ * 旧 NestJS 是 3100(HTTP+WS 同端口) / 3101(独立实时进程)，两套可同时跑，
+ * 切换只改这两个常量 —— 但要注意**帧协议不同**（tserver 是 TSF 原生二进制帧），
+ * 客户端网络层已经按二进制帧改造，切回旧服务端需要同时回滚 `RealtimeClient`。
+ */
+const DEV_HTTP_PORT = 3200;
+
+/** 游戏服（WS）端口：与 HTTP 不同进程，客户端必须单独知道它在哪 */
+const DEV_REALTIME_PORT = 3201;
 
 /**
  * 开发模式的接口根地址：主机由**页面**决定
@@ -44,7 +55,18 @@ const DEV_PORT = 3100;
  * @param pageHostname 当前页面的主机名（可为空）
  */
 export function devBaseUrlFor(pageHostname: string): string {
-  return `http://${pageHostname}:${DEV_PORT}/api`;
+  return `http://${pageHostname}:${DEV_HTTP_PORT}/api`;
+}
+
+/**
+ * 开发模式的 WS 根地址（不含路径）
+ *
+ * 只有开发期需要：生产是 nginx 同源分流（`/api` → login，`/api/realtime` → game），
+ * 客户端只认一个 baseUrl。开发期两个服务在不同端口，所以单独给一个根地址；
+ * 返回空串表示「由 baseUrl 推导」（生产走这条）。
+ */
+export function devRealtimeBaseFor(pageHostname: string): string {
+  return `ws://${pageHostname}:${DEV_REALTIME_PORT}`;
 }
 
 /**
@@ -66,6 +88,13 @@ const PROD_BASE_URL = "/api";
 export const networkConfig = {
   /** 接口根地址（后面接 ui/utils/net/ApiRoutes 里登记的路由） */
   baseUrl: DEV_MODE ? devBaseUrlFor(pageHostname()) : PROD_BASE_URL,
+  /**
+   * 实时通道的根地址（`ws://host:port`）
+   *
+   * 开发期 game 是独立进程（:3201），与 HTTP 不同端口，必须单独给；
+   * 空串 = 由 `baseUrl` 推导（生产：同源 `/api/realtime`，nginx 按前缀分流到 game）。
+   */
+  realtimeBaseUrl: DEV_MODE ? devRealtimeBaseFor(pageHostname()) : "",
   /** 单次请求超时（毫秒） */
   timeout: 10000,
   /** 网络层失败（连不上 / 超时）的重试次数；业务失败不重试 */

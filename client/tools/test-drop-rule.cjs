@@ -117,7 +117,7 @@ console.log("\n=== 结构：铺地只剩服务端一条路 ===");
   check(!monsterManager.includes("DropManager."), "MonsterManager 不再碰掉落（只清怪）");
   check(dropManager.includes("this.items.has(snapshot.dropId)"), "同一件掉落重复广播时不重复铺（幂等）");
 
-  check(combatChannel.includes('RealtimeClient.send({ type: "pick", data: { dropId } })'), "pick 帧只带 dropId（不再发 castId + 下标）");
+  check(combatChannel.includes('RealtimeClient.send(MsgId.PICK, { dropId })'), "pick 帧只带 dropId（不再发 castId + 下标）");
   check(combatChannel.includes("dispatchDropSpawn") && combatChannel.includes("dispatchDropRemove") && combatChannel.includes("dispatchDropNotice"), "三条掉落帧都有分发入口");
   check(
     realtimeClient.includes('frame.type === "dropSpawn"') &&

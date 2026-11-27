@@ -1,3 +1,4 @@
+import { MsgId } from "./MsgId";
 import NetDiagnostics from "./NetDiagnostics";
 import RealtimeClient from "./RealtimeClient";
 import { RealtimeStatus } from "./RealtimeClient";
@@ -876,12 +877,12 @@ export default class CombatChannel {
     this.castSeq += 1;
     // castId → skillId 对账（#1133）：settle 拒绝帧只带 castId，上层要拿 skillId 对齐冷却
     this.pendingCasts.set(this.castSeq, skillId);
-    RealtimeClient.send({
-      type: "cast",
-      data: spot
+    RealtimeClient.send(
+      MsgId.CAST,
+      spot
         ? { castId: this.castSeq, skillId, targetId, monsterKey, x: spot.x, y: spot.y }
         : { castId: this.castSeq, skillId, targetId, monsterKey },
-    });
+    );
   }
 
   /**
@@ -891,13 +892,13 @@ export default class CombatChannel {
    */
   static sendWorldJoin(mapId: string): void {
     this.lastJoin = { mapId };
-    RealtimeClient.send({ type: "worldJoin", data: { mapId } });
+    RealtimeClient.send(MsgId.WORLD_JOIN, { mapId });
   }
 
   /** 断线重连成功后重发最近一次进图登记（没有就不发；RealtimeClient 在 welcome 后调用） */
   static resendWorldJoin(): void {
     if (!this.lastJoin) return;
-    RealtimeClient.send({ type: "worldJoin", data: { mapId: this.lastJoin.mapId } });
+    RealtimeClient.send(MsgId.WORLD_JOIN, { mapId: this.lastJoin.mapId });
   }
 
   /**
@@ -913,7 +914,7 @@ export default class CombatChannel {
     if (now - this.lastPositionSentAt < this.POSITION_INTERVAL) return;
     this.lastPositionSentAt = now;
     // #768 帧瘦身：坐标整数像素（world 系本来就是整数刻度，小数是 Cocos 浮点累加的尾巴）
-    RealtimeClient.send({ type: "pos", data: { mapId, x: Math.round(x), y: Math.round(y), hp, moving } });
+    RealtimeClient.send(MsgId.POS, { mapId, x: Math.round(x), y: Math.round(y), hp, moving });
   }
 
   /** 换图重置位置上报节流（新图的第一帧位置要立刻送上去） */
@@ -932,13 +933,13 @@ export default class CombatChannel {
   static requestPath(mapId: string, to: { x: number; y: number }): number {
     if (!this.active) return 0;
     this.pathSeq += 1;
-    const sent = RealtimeClient.send({ type: "pathFind", data: { mapId, to, seq: this.pathSeq } });
+    const sent = RealtimeClient.send(MsgId.PATH_FIND, { mapId, to, seq: this.pathSeq });
     return sent ? this.pathSeq : 0;
   }
 
   /** 换图前清掉旧图的幂等账（怪物管理器清场时调用；旧图的世界状态不受影响） */
   static resetTargets(): void {
-    RealtimeClient.send({ type: "targetsReset" });
+    RealtimeClient.send(MsgId.TARGETS_RESET);
   }
 
   /**
@@ -946,7 +947,7 @@ export default class CombatChannel {
    * 而不是把消息塞进本地列表假装发成功（回显才是成功）。
    */
   static sendChat(channel: ChatChannel, text: string, toRoleId?: string): boolean {
-    return RealtimeClient.send({ type: "chat", data: { channel, text, toRoleId } });
+    return RealtimeClient.send(MsgId.CHAT, { channel, text, toRoleId });
   }
 
   /**
@@ -960,7 +961,7 @@ export default class CombatChannel {
    * 调用方据此保留在途标记，等通道恢复后再试。
    */
   static sendPick(dropId: string): boolean {
-    return RealtimeClient.send({ type: "pick", data: { dropId } });
+    return RealtimeClient.send(MsgId.PICK, { dropId });
   }
 
   /**
@@ -1141,7 +1142,7 @@ export default class CombatChannel {
    * （调用方据此提示「通道未连接」，别把动作当成已发出）。
    */
   static sendParty(action: PartyAction, roleId?: string): boolean {
-    return RealtimeClient.send({ type: "party", data: roleId ? { action, roleId } : { action } });
+    return RealtimeClient.send(MsgId.PARTY, roleId ? { action, roleId } : { action });
   }
 
   /** RealtimeClient 收到 party 帧后走这里（#399：成员 / 队长 / 人数变化，空 partyId = 我不在队伍） */
@@ -1277,7 +1278,7 @@ export default class CombatChannel {
       settle({ mapId, ok: true });
     }, timeoutMs);
     this.pendingMapEnter = { mapId, settle, timer };
-    RealtimeClient.send({ type: "mapEnter", data: { mapId } });
+    RealtimeClient.send(MsgId.MAP_ENTER, { mapId });
   }
 
   /**
@@ -1322,7 +1323,7 @@ export default class CombatChannel {
       settle({ ok: false, channel: this.lastChannel, mapId: this.lastJoin?.mapId ?? "", timedOut: true });
     }, timeoutMs);
     this.pendingChangeChannel = { settle, timer };
-    RealtimeClient.send({ type: "changeChannel", data: { channel } });
+    RealtimeClient.send(MsgId.CHANGE_CHANNEL, { channel });
     return true;
   }
 

@@ -104,10 +104,68 @@ const sockets = [];
  * 另外三个方法模拟服务端的动作：accept（握手完成并发 welcome）、deliver（推一帧）、
  * serverClose（服务端断开）—— 对应真实世界里的三种事件。
  */
+/**
+ * 帧编解码（独立实现，与 `client/assets/ui/utils/net/Codec.ts` 同格式）
+ *
+ * 刻意不复用被测代码：这样「客户端编解码写错」才会被测出来，而不是两边一起错。
+ * TSF 原生 8 字节头：| len(4B BE, 含头) | msgId(2B BE) | flags(1B) | reserved(1B) | body |
+ */
+function encodeFrame(msgId, data) {
+  const body = Buffer.from(JSON.stringify(data ?? {}), "utf8");
+  const len = 8 + body.length;
+  const buf = Buffer.alloc(len);
+  buf.writeUInt32BE(len, 0);
+  buf.writeUInt16BE(msgId & 0xffff, 4);
+  buf[6] = 0;
+  buf[7] = 0;
+  body.copy(buf, 8);
+  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+}
+
+function decodeFrame(raw) {
+  if (!(raw instanceof ArrayBuffer)) return null;
+  const buf = Buffer.from(raw);
+  if (buf.length < 8) return null;
+  const len = buf.readUInt32BE(0);
+  if (len < 8 || buf.length < len) return null;
+  const msgId = buf.readUInt16BE(4);
+  const text = buf.subarray(8, len).toString("utf8");
+  if (text === "") return { msgId, data: {} };
+  try {
+    const parsed = JSON.parse(text);
+    return { msgId, data: parsed && typeof parsed === "object" ? parsed : {} };
+  } catch {
+    return null;
+  }
+}
+
+/** 本测试用到的消息号（与 tserver/shared/src/Protocol/MsgId.php 同值） */
+const MSG = {
+  KICKED: 4,
+  ERR: 400,
+  AUTH_REQ: 1001,
+  AUTH_OK: 1002,
+  HEARTBEAT_REQ: 1003,
+  HEARTBEAT_ACK: 1004,
+  WORLD_JOIN: 2001,
+};
+
+/**
+ * 假 WebSocket
+ *
+ * 只实现本类用到的东西：url / readyState / binaryType / send / close / 四个回调。
+ * 另外几个方法模拟服务端的动作：accept（握手完成并发 AUTH_OK）、deliver（推一帧）、
+ * serverClose（断开）、reject（连不上）—— 对应真实世界里的几种事件。
+ *
+ * **收发都是真的二进制帧**：`sent` 里存的是解出来的 `{msgId, data}`，
+ * 所以断言看得到客户端到底发了哪个消息号、载荷是什么。
+ */
 class FakeSocket {
   constructor(url) {
     this.url = url;
     this.readyState = 0;
+    this.binaryType = "blob";
+    /** 客户端发出来的帧（已解码） */
     this.sent = [];
     this.closed = null;
     this.onopen = null;
@@ -117,7 +175,9 @@ class FakeSocket {
     sockets.push(this);
   }
   send(data) {
-    this.sent.push(data);
+    const frame = decodeFrame(data);
+    // 解不出来说明客户端发的东西不是一帧 —— 记下来让断言有机会发现
+    this.sent.push(frame ?? { msgId: -1, data: { _raw: String(data) } });
   }
   close(code, reason) {
     if (this.readyState === 3) return;
@@ -126,15 +186,19 @@ class FakeSocket {
     // 真实 WebSocket 的 close 回调是异步的
     setTimeout(() => this.onclose && this.onclose({ code: this.closed.code, reason: this.closed.reason }), 0);
   }
-  /** 模拟：握手完成（服务端若有 welcome，随后就推过来） */
-  accept(welcome) {
+  /** 模拟：握手完成（客户端会在 onopen 里发 AUTH_REQ，随后由用例回 AUTH_OK） */
+  accept(authOk) {
     this.readyState = 1;
     if (this.onopen) this.onopen();
-    if (welcome) this.deliver(welcome);
+    if (authOk) this.deliver(MSG.AUTH_OK, authOk);
   }
-  /** 模拟：服务端推一帧（对象会 JSON 序列化；传字符串则原样发，用来试坏帧） */
-  deliver(frame) {
-    if (this.onmessage) this.onmessage({ data: typeof frame === "string" ? frame : JSON.stringify(frame) });
+  /** 模拟：服务端推一帧（msgId + 载荷） */
+  deliver(msgId, data) {
+    if (this.onmessage) this.onmessage({ data: encodeFrame(msgId, data) });
+  }
+  /** 模拟：推一段坏字节（长度/JSON 都可能是坏的） */
+  deliverRaw(buf) {
+    if (this.onmessage) this.onmessage({ data: buf });
   }
   /** 模拟：服务端主动断开（带关闭码，如 1001 / 4000） */
   serverClose(code, reason) {
@@ -174,9 +238,13 @@ global.setTimeout = (fn, ms, ...rest) => {
   return realSetTimeout(fn, ms, ...rest);
 };
 
-const welcomeFrame = (heartbeatMs) => ({
-  type: "welcome",
-  data: { userId: "acc_1", username: "tester", heartbeatMs, serverTime: Date.now() },
+/** AUTH_OK（= 以前的 welcome）：握手成功的应答，带身份 / 心跳间隔 / 服务端时刻 */
+const authOkFrame = (heartbeatMs) => ({
+  ok: true,
+  userId: "acc_1",
+  username: "tester",
+  heartbeatMs,
+  serverTime: Date.now(),
 });
 
 /** 临时改 configs/network.realtime 的几项，返回还原函数（as const 只是类型层面，运行期可写） */
@@ -210,7 +278,7 @@ async function connectOk(heartbeatMs = 600000) {
   RealtimeClient.start();
   await waitFor(() => sockets.length > 0);
   const socket = sockets[sockets.length - 1];
-  socket.accept(welcomeFrame(heartbeatMs));
+  socket.accept(authOkFrame(heartbeatMs));
   await delay(0);
   return socket;
 }
@@ -225,36 +293,41 @@ async function connectOk(heartbeatMs = 600000) {
   );
 
   const savedBaseUrl = networkConfig.baseUrl;
+  const savedRealtimeBase = networkConfig.realtimeBaseUrl;
 
+  // ---- 生产：同源 /api，realtimeBaseUrl 为空时由 baseUrl 推导 ----
+  networkConfig.realtimeBaseUrl = "";
   networkConfig.baseUrl = "http://localhost:3100/api";
-  check(buildRealtimeUrl("TK") === "ws://localhost:3100/api/realtime?ticket=TK", "http 地址 → ws（本地开发形态）", buildRealtimeUrl("TK"));
+  check(buildRealtimeUrl() === "ws://localhost:3100/api/realtime", "http 地址 → ws", buildRealtimeUrl());
 
   networkConfig.baseUrl = "https://game.example.com/api";
-  check(buildRealtimeUrl("TK") === "wss://game.example.com/api/realtime?ticket=TK", "https 地址 → wss（https 页面里连 ws 会被浏览器直接拦掉）", buildRealtimeUrl("TK"));
+  check(buildRealtimeUrl() === "wss://game.example.com/api/realtime", "https 地址 → wss（https 页面里连 ws 会被浏览器直接拦掉）", buildRealtimeUrl());
 
   globalThis.location = { protocol: "https:", host: "game.example.com" };
   networkConfig.baseUrl = "/api";
-  check(buildRealtimeUrl("TK") === "wss://game.example.com/api/realtime?ticket=TK", "线上同源相对地址（/api）借当前页面的协议与主机补全", buildRealtimeUrl("TK"));
+  check(buildRealtimeUrl() === "wss://game.example.com/api/realtime", "线上同源相对地址（/api）借当前页面的协议与主机补全", buildRealtimeUrl());
 
   globalThis.location = { protocol: "http:", host: "192.168.1.10:8080" };
-  check(buildRealtimeUrl("TK") === "ws://192.168.1.10:8080/api/realtime?ticket=TK", "同源 + http 页面 → ws（局域网调试）", buildRealtimeUrl("TK"));
+  check(buildRealtimeUrl() === "ws://192.168.1.10:8080/api/realtime", "同源 + http 页面 → ws（局域网调试）", buildRealtimeUrl());
 
-  check(buildRealtimeUrl("a b/c").indexOf("?ticket=a%20b%2Fc") > 0, "票据进 query 前做 encodeURIComponent", buildRealtimeUrl("a b/c"));
-
-  networkConfig.baseUrl = "http://localhost:3100/api";
+  // ---- 开发：game 与 login 是不同进程/端口，realtimeBaseUrl 显式给出 ----
+  networkConfig.realtimeBaseUrl = "ws://localhost:3201";
+  networkConfig.baseUrl = "http://localhost:3200/api";
   check(
-    buildRealtimeUrl("TK", 1) === "ws://localhost:3100/api/realtime/s1?ticket=TK",
+    buildRealtimeUrl() === "ws://localhost:3201/realtime",
+    "开发期 game 独立端口 → 直接用 realtimeBaseUrl（不从 baseUrl 推端口）",
+    buildRealtimeUrl(),
+  );
+  check(
+    buildRealtimeUrl(1) === "ws://localhost:3201/realtime/s1",
     "票里带分片号 → 路径拼上 /s<k>（nginx 按这段前缀分流，客户端不自己算区落在哪片）",
-    buildRealtimeUrl("TK", 1),
+    buildRealtimeUrl(1),
   );
-  check(
-    buildRealtimeUrl("TK", 0) === "ws://localhost:3100/api/realtime?ticket=TK",
-    "第 0 片不拼前缀（不分片部署与老服务端都只认 …/realtime，少一段就少一个兼容分支）",
-    buildRealtimeUrl("TK", 0),
-  );
+  check(buildRealtimeUrl(0) === "ws://localhost:3201/realtime", "第 0 片不拼前缀（单进程部署少一个分支）", buildRealtimeUrl(0));
 
   globalThis.location = undefined;
   networkConfig.baseUrl = savedBaseUrl;
+  networkConfig.realtimeBaseUrl = savedRealtimeBase;
 
   console.log("\n— B. 未登录不连 —");
 
@@ -270,8 +343,10 @@ async function connectOk(heartbeatMs = 600000) {
   const socket = await connectOk();
   check(requests.length === 1 && requests[0].method === "POST" && requests[0].url === `${networkConfig.baseUrl}/realtime/ticket`, "先取票据（POST，路径来自生成的路由）", requests[0] && requests[0].url);
   check(requests[0].headers.Authorization === "Bearer tk_test", "取票据带令牌（请求层统一注入，业务层不自己拼）");
-  check(socket.url === buildRealtimeUrl("TK"), "建连地址 = baseUrl 推导出的 ws 地址 + 一次性票据", socket.url);
-  check(RealtimeClient.status === RealtimeStatus.Connected && RealtimeClient.onlineUserId === "acc_1", "收到 welcome 才算连上（身份来自服务端的 welcome）", statusOf());
+  check(socket.url === buildRealtimeUrl(), "建连地址 = 推导出的 ws 地址（票据改走 AUTH 帧，不再进 URL）", socket.url);
+  check(socket.binaryType === "arraybuffer", "建连即设 binaryType=arraybuffer（TSF 只认二进制帧）", socket.binaryType);
+  check(socket.sent.length >= 1 && socket.sent[0].msgId === MSG.AUTH_REQ, "连上第一帧就是 AUTH_REQ（票在载荷里）", JSON.stringify(socket.sent[0]));
+  check(RealtimeClient.status === RealtimeStatus.Connected && RealtimeClient.onlineUserId === "acc_1", "收到 AUTH_OK 才算连上（身份来自服务端）", statusOf());
   check(changes.length === 2 && changes[0].status === RealtimeStatus.Connecting && changes[1].status === RealtimeStatus.Connected, "状态先 Connecting 再 Connected");
   check(changes[1].reconnected === false && changes[1].lost === false, "首次连上不算「重连回来」，也不报掉线");
   RealtimeClient.stop();
@@ -281,10 +356,11 @@ async function connectOk(heartbeatMs = 600000) {
   reset();
   let restore = tuneRealtime({ pongTimeout: 60, reconnectBaseDelay: 600000 });
   const live = await connectOk(20);
-  await waitFor(() => live.sent.length > 0, 500);
-  check(live.sent[0] === JSON.stringify({ type: "ping" }), "按 welcome 给的 heartbeatMs 发心跳（不是把间隔写死在客户端）", live.sent[0]);
-  // 连续应答：应答超时是 60ms，低于它就一定会被判掉线 —— 活着即说明 pong 确实撤掉了判据
-  const reply = setInterval(() => live.deliver({ type: "pong", data: { serverTime: Date.now() } }), 20);
+  await waitFor(() => live.sent.some((frame) => frame.msgId === MSG.HEARTBEAT_REQ), 500);
+  const firstPing = live.sent.find((frame) => frame.msgId === MSG.HEARTBEAT_REQ);
+  check(firstPing !== undefined, "按 AUTH_OK 给的 heartbeatMs 发心跳（不是把间隔写死在客户端）", JSON.stringify(firstPing));
+  // 连续应答：应答超时是 60ms，低于它就一定会被判掉线 —— 活着即说明应答确实撤掉了判据
+  const reply = setInterval(() => live.deliver(MSG.HEARTBEAT_ACK, { serverTime: Date.now() }), 20);
   await delay(240);
   clearInterval(reply);
   check(RealtimeClient.status === RealtimeStatus.Connected, "心跳一直有人应 → 连接一直活着（pong 撤掉了应答超时）", statusOf());
@@ -333,7 +409,7 @@ async function connectOk(heartbeatMs = 600000) {
 
   responder = () => ({ status: 200, text: envelope(0, "请求成功", { ticket: "TK", expiresIn: 30000 }) });
   await waitFor(() => sockets.length > 0, 3000);
-  sockets[sockets.length - 1].accept(welcomeFrame());
+  sockets[sockets.length - 1].accept(authOkFrame());
   await delay(0);
   scheduledDelays.length = 0;
   sockets[sockets.length - 1].serverClose(1006, "网络中断");
@@ -370,18 +446,30 @@ async function connectOk(heartbeatMs = 600000) {
   check(requests.length === requestsOnAuthFail, "不会拿着一张永远取不到的票反复重试", `取票请求 ${requests.length} 次`);
   restore();
 
-  console.log("\n— J. 被别处顶掉（close 4000）：不抢回来 —");
+  console.log("\n— J. 被别处顶掉：KICKED 帧 + close 1006（tserver 的实际行为）—— 不抢回来 —");
 
   reset();
   restore = tuneRealtime({ reconnectBaseDelay: 20 });
   const taken = await connectOk();
-  taken.serverClose(REALTIME_CLOSE.REPLACED, "已在别处建立新的连接");
+  // tserver 的顶号：先发 KICKED(4)，再关连接（框架关连接不带 code，实测 1006）
+  taken.deliver(MSG.KICKED, { message: "账号在别处登录" });
+  taken.serverClose(1006, "");
   await delay(0);
   check(RealtimeClient.status === RealtimeStatus.Disconnected, "被顶掉 → 断开", statusOf());
   check(lastChange().willRetry === false && lastChange().lost === true, "明确「不会重连」（抢回来只会让两个客户端互相踢）", JSON.stringify(lastChange()));
   const requestsAtDrop = requests.length;
   await delay(150);
   check(requests.length === requestsAtDrop && sockets.length === 1, "确实没有再取票 / 没有再建连", `取票请求仍为 ${requests.length} 次`);
+  restore();
+
+  console.log("\n— J1. 老服务端的顶号表达（close 4000）仍然认 —");
+
+  reset();
+  restore = tuneRealtime({ reconnectBaseDelay: 20 });
+  const legacyTaken = await connectOk();
+  legacyTaken.serverClose(REALTIME_CLOSE.REPLACED, "已在别处建立新的连接");
+  await delay(0);
+  check(RealtimeClient.status === RealtimeStatus.Disconnected && lastChange().willRetry === false, "close 4000 → 断开且不重连（兼容旧服务端）", JSON.stringify(lastChange()));
   restore();
 
   console.log("\n— J2. 连错分片（close 4003）：立刻重取票重连，连错多次才退回退避 —");
@@ -391,7 +479,7 @@ async function connectOk(heartbeatMs = 600000) {
   // 票里带分片号 → 客户端跟着票走（哪个进程管这个区由服务端说了算）
   responder = () => ({ status: 200, text: envelope(0, "请求成功", { ticket: "TK", expiresIn: 30000, shard: 1 }) });
   const sharded = await connectOk();
-  check(sharded.url.indexOf("/api/realtime/s1?ticket=") > 0, "票里 shard=1 → 建连地址拼上 /s1", sharded.url);
+  check(sharded.url.indexOf("/realtime/s1") > 0, "票里 shard=1 → 建连地址拼上 /s1", sharded.url);
 
   // 4003 是确定性失败：重取票就能拿到对的片，所以**不等退避**
   scheduledDelays.length = 0;
@@ -422,9 +510,9 @@ async function connectOk(heartbeatMs = 600000) {
 
   reset();
   const tolerant = await connectOk();
-  tolerant.deliver({ type: "error", data: { message: "不认识的消息类型：x" } });
-  tolerant.deliver("这不是 JSON");
-  tolerant.deliver({ type: "将来的业务消息", data: {} });
+  tolerant.deliver(MSG.ERR, { message: "不认识的消息类型：x" });
+  tolerant.deliverRaw(new TextEncoder().encode("这不是 JSON").buffer);
+  tolerant.deliver(9999, { anything: true });
   await delay(0);
   check(RealtimeClient.status === RealtimeStatus.Connected && tolerant.closed === null, "服务端的 error 帧 / 坏帧 / 将来的业务帧都不该把连接搞断");
   RealtimeClient.stop();
@@ -459,14 +547,7 @@ async function connectOk(heartbeatMs = 600000) {
     // 2) 首次建连（不是重连）→ welcome 后应把这条 worldJoin 补发出去
     const lateSocket = await connectOk();
     await delay(0);
-    const frames = lateSocket.sent.map((raw) => {
-      try {
-        return JSON.parse(raw);
-      } catch (e) {
-        return { type: "unparsable" };
-      }
-    });
-    const joins = frames.filter((frame) => frame.type === "worldJoin");
+    const joins = lateSocket.sent.filter((frame) => frame.msgId === MSG.WORLD_JOIN);
     check(joins.length === 1, "首次 welcome 补发进图登记（这条时序下才有救）", `发了 ${joins.length} 条 worldJoin`);
     check(joins.length === 1 && joins[0].data && joins[0].data.mapId === "map_newbie", "补发的就是先前登记的那张图");
     check(changes[changes.length - 1].reconnected === false, "这次仍是「首连」而不是重连（补发不再依赖 reconnected）");
@@ -481,7 +562,7 @@ async function connectOk(heartbeatMs = 600000) {
     const shown = [];
     CombatChannel.onServerError = (error) => shown.push(error);
     const rejected = await connectOk();
-    rejected.deliver({ type: "error", data: { code: 20012, message: "背包已满" } });
+    rejected.deliver(MSG.ERR, { code: 20012, message: "背包已满" });
     await delay(0);
     check(
       shown.length === 1 && shown[0].code === 20012 && shown[0].message === "背包已满",
@@ -489,9 +570,9 @@ async function connectOk(heartbeatMs = 600000) {
       JSON.stringify(shown),
     );
     const before = shown.length;
-    rejected.deliver({ type: "error", data: { code: 1 } });
-    rejected.deliver({ type: "error", data: null });
-    rejected.deliver({ type: "error" });
+    rejected.deliver(MSG.ERR, { code: 1 });
+    rejected.deliver(MSG.ERR, null);
+    rejected.deliver(MSG.ERR);
     await delay(0);
     check(shown.length === before, "没有 message 的 error 帧不弹空提示（只打日志）");
     check(RealtimeClient.status === RealtimeStatus.Connected, "error 帧不影响连接状态（对端还在说话）");

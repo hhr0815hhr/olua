@@ -46,12 +46,12 @@ try {
   console.log("\n— A. world 帧的线字段进契约 —");
   check(/roomId\?: string/.test(combat) && /slot\?: string/.test(combat), "WorldSnapshot 带 roomId / slot（#1000 服务端已发，客户端接住）");
   check(/channel\?: number/.test(combat) && /capacity\?: number/.test(combat), "WorldSnapshot 带 channel / capacity");
-  check(/dispatchChangeChannelResult/.test(realtime) && /"changeChannelResult"/.test(realtime), "RealtimeClient 分发 changeChannelResult 帧");
+  check(/dispatchChangeChannelResult/.test(realtime) && /case MsgId\.CHANGE_CHANNEL_RESULT:/.test(realtime), "RealtimeClient 分发 changeChannelResult 帧");
 
   console.log("\n— B. 换线的发送纪律 —");
   check(/if \(!this\.active\) return false;/.test(combat), "通道不在线时不发（返回 false，调用方提示而不是干等）");
   check(/if \(this\.pendingChangeChannel\) return false;/.test(combat), "已有请求在途时不发（一次只换一条）");
-  check(/type: "changeChannel", data: \{ channel \}/.test(combat), "上行就是 changeChannel + 目标线号");
+  check(/MsgId\.CHANGE_CHANNEL, \{ channel \}/.test(combat), "上行就是 changeChannel + 目标线号");
   check(/timedOut: true/.test(combat) && /换线判定超时/.test(combat), "超时按失败收场（timedOut），弹窗不会永远转圈");
   check(/static cancelChangeChannel/.test(combat) && /clearTimeout\(pending\.timer\)/.test(combat), "有撤掉在途请求的出口（场景销毁用）");
 

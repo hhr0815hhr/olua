@@ -3,35 +3,41 @@ import { ApiRoutes } from "./ApiRoutes";
 import { RealtimeApi } from "./Api";
 import ApiError from "./ApiError";
 import { REALTIME_CLOSE } from "./ApiCodes";
+import { decodeFrame, encodeFrame } from "./Codec";
 import CombatChannel from "./CombatChannel";
+import { MsgId } from "./MsgId";
 import NetDiagnostics from "./NetDiagnostics";
 import ServerClock from "./ServerClock";
 import Session from "./Session";
 
 /**
- * 实时通道的客户端一半（服务端那一半见 `server/src/modules/realtime`，验收在 #33）
+ * 实时通道的客户端一半（对端：`tserver/game`，TSF 原生二进制帧）
  *
- * 只做「把管子接上并养活着」：取票据 → 建连 → **应用层**心跳 → 指数退避重连。
- * 通道上跑什么业务消息（战斗指令 / 结算结果）是 #34 的事，这里不认识它们的形状。
+ * 职责仍是「把管子接上并养活着」：取票 → 建连 → 发 AUTH → **应用层**心跳 → 指数退避重连。
+ * 通道上跑什么业务消息由 `CombatChannel` 解释，这里只按 msgId 转发。
  *
- * ## 为什么是「先取票据再连」
- * WS 握手没有 `Authorization` 头的便利。把能用 7 天的访问令牌塞进 URL query 是明确的坏做法
- * （代理日志、浏览器历史、Referer 都会留痕），所以服务端在中间放了一张**一次性票据**：
- * 取票走普通的 `POST /realtime/ticket`（令牌由请求层统一注入），票据默认 30 秒过期、用掉即删。
+ * ## 帧格式（TSF 原生，唯一权威 `tsf/src/Protocol/Frame/HeaderFrame.php`）
  *
- * ## 两种「连不上」必须分开处理（这是本类的主要逻辑）
+ * ```
+ * | len(4B 大端, 含 8B 头) | msgId(2B 大端) | flags(1B) | reserved(1B) | body |
+ * ```
+ * WS 用**二进制**收发（`binaryType = "arraybuffer"`），载荷是 JSON。服务端文本帧不认。
+ *
+ * ## 握手为什么是「连上之后发 AUTH」而不是 URL 带票
+ *
+ * TSF 的 `WsServer` 只做纯传输（open 回调拿不到 query），票只能走业务帧。
+ * 所以：`POST /realtime/ticket` 取票 → WS 建连 → 发 `AUTH_REQ{token}` → 收 `AUTH_OK`。
+ * `AUTH_OK` 就是以前的 `welcome`：带 `heartbeatMs` / `serverTime` / `userId`。
+ *
+ * ## 两种「连不上」必须分开处理
  * 1. **令牌失效**（`401` / `40100` 系）—— 请求层已经把人送回登录场景了，重连没有意义：停。
- * 2. **票据过期 / 网络抖动** —— 票据是一次性的、只活几十秒，重连失败大多是因为它过期了；
- *    此时**只需重新取一张票**，绝不能把玩家踢回登录页（他什么都没做错）。
+ * 2. **票据过期 / 网络抖动** —— 票据只活几十秒，重连失败大多是因为它过期了；
+ *    此时**只需重新取一张票**，绝不能把玩家踢回登录页。
  *
- * ## 被顶掉（close 4000）不抢回来
- * 服务端一个账号只留一条连接（新连接把旧的关掉）。被顶掉的那条**不该立刻重连**，
- * 否则两个客户端会互相踢、来回刷。所以收到 `4000` 就停在这里，等下次进游戏再说。
- *
- * ## 心跳为什么是应用层的
- * 浏览器拿不到协议层的 ping/pong 帧（那是 `ws` 自己处理的），客户端要量往返、要判断
- * 「多久没响应算掉线」，只能自己发。间隔以服务端 `welcome` 给的 `heartbeatMs` 为准 ——
- * 服务端改间隔不必跟着改客户端（见 configs/network.realtime 的说明）。
+ * ## 被顶掉不抢回来
+ * 服务端一个账号只留一条连接。被顶掉时对端先发 `KICKED(4)` 帧再关连接
+ * （关闭码实测是 1006 —— 框架关连接不带 code），所以判据是**收到过 KICKED**，
+ * 不能只靠 close 4000。
  */
 
 /** 实时通道的连接状态 */
@@ -40,7 +46,7 @@ export enum RealtimeStatus {
   Idle = "idle",
   /** 正在取票据 / 建连 / 退避等待中 */
   Connecting = "connecting",
-  /** 已连上（收到过 welcome） */
+  /** 已连上（收到过 AUTH_OK） */
   Connected = "connected",
   /** 掉线了 */
   Disconnected = "disconnected",
@@ -49,8 +55,7 @@ export enum RealtimeStatus {
 /**
  * 状态变化的说明
  *
- * 三个布尔各管一件事，接线方（ui/Game）据此决定提示哪一句 —— 都在这里判完，
- * RealtimeClient 自己不弹提示（它不认识界面）。
+ * 三个布尔各管一件事，接线方（ui/Game）据此决定提示哪一句。
  */
 export interface RealtimeStatusChange {
   status: RealtimeStatus;
@@ -58,26 +63,23 @@ export interface RealtimeStatusChange {
   willRetry: boolean;
   /** 进入 `Connected` 时：这次是「断线之后又连回来」（首次连上为 false） */
   reconnected: boolean;
-  /**
-   * 进入 `Disconnected` 时：这次是「**本来连着**、刚掉」
-   *
-   * 重连失败（压根没连上过）不算 —— 否则服务端挂掉的期间会提示刷屏。
-   */
+  /** 进入 `Disconnected` 时：这次是「**本来连着**、刚掉」 */
   lost: boolean;
-  /** 断开的说明（服务端的 close reason 或关闭码），只用于日志与排查 */
+  /** 断开的说明（关闭码），只用于日志与排查 */
   reason?: string;
 }
 
-/** `WebSocket.OPEN` 的取值（协议固定为 1；不直接用 `WebSocket.OPEN` 是为了在没有全局构造器的环境里也能判） */
+/** `WebSocket.OPEN` 的取值（协议固定为 1） */
 const SOCKET_OPEN = 1;
 
 /**
- * 实时通道的握手路径
+ * 实时通道的路径段
  *
- * 服务端把网关挂在**取票据接口的同一段路径**下（`realtime.protocol.ts` 的 `REALTIME_PATH`
- * 同时给 HTTP 路由与 WS 升级路径用），所以这里从**生成的路由**去掉末段取到 ——
- * 客户端不再写第二份路径字面量（`tools/audit-api-hardcode.cjs` 守着「路径只来自生成物」）。
- * 生成物改了写法（比如票据路由不再挂在网关下）时，`test-realtime.cjs` 会当场报出来。
+ * 服务端把 WS 挂在取票据接口的同一段路径下（`REALTIME_PATH` 同时给 HTTP 路由与 WS
+ * 升级路径用），所以这里从**生成的路由**去掉末段取到 —— 客户端不写第二份路径字面量
+ * （`tools/audit-api-hardcode.cjs` 守着「路径只来自生成物」）。
+ *
+ * 注意：TSF 的 WS 服务不看路径（监听端口即收），保留这段是为了生产 nginx 能按前缀分流。
  */
 export function realtimePath(): string {
   const ticketRoute = ApiRoutes.realtime.ticket;
@@ -100,22 +102,20 @@ function wsOriginOf(baseUrl: string): string {
 }
 
 /**
- * 拼一条完整的实时连接地址（主机与路径都从 configs/network.baseUrl 推出来）
+ * 拼一条完整的实时连接地址
  *
- * `shard`（#770 按区分片）：票里带「这个账号该连哪个实时进程」，非 0 时要把它拼进路径
- * （服务端的 `shardSegment()` = `s<号>`，nginx 按这段前缀分流到对应进程）。
- * **0 不拼**：不分片的部署与老服务端都只认 `…/realtime`，少拼一段就少一个兼容分支。
+ * `realtimeBaseUrl` 非空（开发期）时直接用它：game 与 login 是不同端口/进程。
+ * 为空（生产）时由 baseUrl 推导，走 nginx 同源分流。
+ *
+ * `shard`（按区分片）：非 0 时拼进路径（`s<号>`），nginx 按这段前缀分流到对应进程。
+ * **0 不拼** —— 单进程部署少一个分支。
  */
-export function buildRealtimeUrl(ticket: string, shard = 0): string {
+export function buildRealtimeUrl(shard = 0): string {
   const base = networkConfig.baseUrl.replace(/\/+$/, "");
+  const explicit = (networkConfig.realtimeBaseUrl ?? "").replace(/\/+$/, "");
+  const origin = explicit !== "" ? explicit : wsOriginOf(base);
   const path = shard > 0 ? `${realtimePath()}/s${shard}` : realtimePath();
-  return `${wsOriginOf(base)}${path}?ticket=${encodeURIComponent(ticket)}`;
-}
-
-/** 服务端会发过来的帧（只声明本类要认的字段，多出来的原样忽略） */
-interface ServerFrame {
-  type?: string;
-  data?: unknown;
+  return `${origin}${path}`;
 }
 
 export default class RealtimeClient {
@@ -128,22 +128,25 @@ export default class RealtimeClient {
   /** 连续失败次数（退避用；连上即清零） */
   private static attempts = 0;
   /**
-   * 连续「连错分片」的次数（#770）
+   * 连续「连错分片」的次数
    *
    * 4003 是**确定性的**失败（票里的区与进程对不上），重取票重连一次就好，所以不退避。
-   * 但万一服务端两侧对不上（比如运维改了分片数却没重启存档进程），不退避就成了热循环 ——
-   * 连续几次之后按普通掉线走退避，至少不会自己把服务端打满。连上即清零。
+   * 但服务端两侧口径对不上时不退避就成了热循环，连着几次之后按普通掉线走退避。连上即清零。
    */
   private static wrongShardRetries = 0;
   private static userId: string | null = null;
+  /** 本次建连要用的票（AUTH 帧里发出去，过期就得重取） */
+  private static pendingTicket = "";
+  /** 对端已把我顶掉：onClose 时据此判「不重连」 */
+  private static kicked = false;
   private static handshakeTimer: ReturnType<typeof setTimeout> | null = null;
   private static pingTimer: ReturnType<typeof setInterval> | null = null;
   private static pongTimer: ReturnType<typeof setTimeout> | null = null;
-  /** 最近一次 ping 的发出时刻（#767 RTT 采样用；null = 不采样） */
+  /** 最近一次心跳的发出时刻（RTT 采样用；null = 不采样） */
   private static pingSentAt: number | null = null;
   private static retryTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** 状态变化出口（接线方在这里提示玩家；不接也能跑，只是没人看见） */
+  /** 状态变化出口（接线方在这里提示玩家；不接也能跑） */
   static onStatusChange: ((change: RealtimeStatusChange) => void) | null = null;
 
   /** 当前状态 */
@@ -159,8 +162,7 @@ export default class RealtimeClient {
   /**
    * 开始连接（幂等：已经在跑就直接返回）
    *
-   * 调用时机：进入游戏场景（`ui/Game.start`）。**没登录就别连** —— 那只会拿到 401，
-   * 而请求层对 401 的处理是把人送回登录场景（从一个没登录的地方被拽走很奇怪）。
+   * 调用时机：进入游戏场景（`ui/Game.start`）。**没登录就别连**。
    */
   static start(): void {
     if (!this.stopped) return;
@@ -171,24 +173,22 @@ export default class RealtimeClient {
     this.stopped = false;
     this.attempts = 0;
     this.wrongShardRetries = 0;
+    this.kicked = false;
     void this.open();
   }
 
-  /**
-   * 停止连接并收尾（幂等）
-   *
-   * 调用时机：离开游戏场景（`ui/Game.onDestroy`）。这里**先摘回调再 close**：
-   * 否则这条自己发起的 close 会被 onClose 当成掉线，又安排一次重连。
-   */
+  /** 停止连接并收尾（幂等） */
   static stop(): void {
     this.stopped = true;
     this.clearTimers();
     const socket = this.socket;
     this.socket = null;
     this.userId = null;
+    this.pendingTicket = "";
     this.everConnected = false;
     this.attempts = 0;
     this.wrongShardRetries = 0;
+    this.kicked = false;
     if (socket) {
       socket.onopen = null;
       socket.onmessage = null;
@@ -212,14 +212,12 @@ export default class RealtimeClient {
     let ticket: string;
     let shard: number;
     try {
-      // 静默：重连是后台自己跑的，失败提示由 onStatusChange 统一发一条，不能让请求层每次都弹
+      // 静默：重连是后台自己跑的，失败提示由 onStatusChange 统一发一条
       const result = await RealtimeApi.ticket({ silent: true });
       ticket = result.ticket;
-      // 分片（#770）：票里带着「这个账号该连哪个实时进程」，非 0 时拼进路径
       shard = result.shard ?? 0;
     } catch (error) {
       console.warn(`[realtime] 取连接票据失败：${error instanceof ApiError ? error.describe() : String(error)}`);
-      // 令牌失效：请求层已经把人送回登录场景了，再连也取不到票 —— 停在这里
       if (error instanceof ApiError && error.needRelogin) {
         this.stop();
         return;
@@ -231,36 +229,43 @@ export default class RealtimeClient {
     this.connect(ticket, shard);
   }
 
-  /** 拿票据去建连（地址由 configs/network.baseUrl 推出来，客户端不写第二份地址） */
+  /** 拿票据去建连（地址由 configs/network 推出来，客户端不写第二份地址） */
   private static connect(ticket: string, shard = 0): void {
     let socket: WebSocket;
     try {
-      socket = new WebSocket(buildRealtimeUrl(ticket, shard));
+      socket = new WebSocket(buildRealtimeUrl(shard));
     } catch (error) {
-      // 地址拼不出来 / 环境没有 WebSocket：按网络抖动处理，退避之后再试
       console.warn(`[realtime] 建立连接失败：${String(error)}`);
       this.scheduleRetry();
       return;
     }
+    this.pendingTicket = ticket;
+    this.kicked = false;
     this.socket = socket;
-    socket.onopen = () => this.armHandshakeTimeout();
+    // TSF 的 WS 只认二进制帧
+    socket.binaryType = "arraybuffer";
+    socket.onopen = () => this.onOpen();
     socket.onmessage = (event: MessageEvent) => this.onFrame(event.data);
-    // onerror 之后紧跟一条 close（浏览器不给细节），统一在 onClose 里处理，这里只记一笔
     socket.onerror = () => console.warn("[realtime] 连接出错");
     socket.onclose = (event: CloseEvent) => this.onClose(event.code, event.reason);
   }
 
   /**
-   * 握手超时兜底
+   * 连上了：先发 AUTH，再挂握手超时
    *
-   * 连上了却没等到 `welcome`（半开的连接、卡在中途的代理）不会自己变成失败 ——
-   * 不定时收掉的话这条连接会一直占着，而客户端还以为自己在「连接中」。
+   * 顺序不能反：超时是给「AUTH 迟迟没有 AUTH_OK」兜底的（半开的连接、卡在中途的代理）。
    */
+  private static onOpen(): void {
+    this.armHandshakeTimeout();
+    this.sendRaw(MsgId.AUTH_REQ, { token: this.pendingTicket });
+  }
+
+  /** 握手超时兜底：连上了却没等到 AUTH_OK，收掉重来 */
   private static armHandshakeTimeout(): void {
     this.clearHandshakeTimer();
     this.handshakeTimer = setTimeout(() => {
       this.handshakeTimer = null;
-      console.warn("[realtime] 握手超时（没等到 welcome），重建连接");
+      console.warn("[realtime] 握手超时（没等到 AUTH_OK），重建连接");
       this.closeSocket();
     }, networkConfig.realtime.handshakeTimeout);
   }
@@ -270,180 +275,169 @@ export default class RealtimeClient {
   //#region 收帧与心跳
 
   private static onFrame(raw: unknown): void {
-    const frame = this.parseFrame(raw);
-    if (!frame) return;
-    if (frame.type === "welcome") {
-      // 先取「这次是首次连上还是断线回来」，再更新标记
-      const reconnected = this.everConnected;
-      this.everConnected = true;
-      this.attempts = 0;
-      this.wrongShardRetries = 0;
-      const data = (frame.data ?? {}) as { heartbeatMs?: unknown; userId?: unknown; serverTime?: unknown };
-      const heartbeatMs = this.heartbeatMsOf(data.heartbeatMs);
-      this.userId = typeof data.userId === "string" ? data.userId : null;
-      // 时钟粗校准（#769）：welcome 自带服务端时刻。没有 RTT 补偿，误差 ≤ 半个 RTT —— 第一个
-      // pong 会用「发出时刻 + 半程」细校准一次，在那之前插值也能跑（只是整体偏几十毫秒）
-      if (typeof data.serverTime === "number") ServerClock.sync(data.serverTime);
-      this.clearHandshakeTimer();
-      this.clearPongTimer();
-      this.armPing(heartbeatMs);
-      console.info(`[realtime] 已连接（账号 ${this.userId ?? "?"}，心跳 ${heartbeatMs}ms）`);
-      // 补发最近一次进图登记：断线回来服务端不记得这个观看者了；
-      // **首次连接也要发** —— 建图常比连接快（#493），那时 spawnAll 已经把图 id 记进 lastJoin
-      // 但没有通道可发，只能在这里补上。没有 lastJoin（还没进过图）时是无操作。
-      CombatChannel.resendWorldJoin();
-      this.emit(RealtimeStatus.Connected, { reconnected });
+    // 二进制帧：ArrayBuffer（也可能被包成 Blob，取决于平台；Blob 需要异步读，这里只处理 ArrayBuffer）
+    if (raw instanceof ArrayBuffer) {
+      const frame = decodeFrame(raw);
+      if (!frame) {
+        console.warn("[realtime] 收到无法解析的帧");
+        return;
+      }
+      this.dispatch(frame.msgId, frame.data);
       return;
     }
-    if (frame.type === "settle") {
-      // 战斗结算（#34）：形状的解释在 CombatChannel，这里只做转发
-      CombatChannel.dispatchSettle(frame.data);
+    console.warn("[realtime] 收到非二进制帧（服务端只发二进制），已忽略");
+  }
+
+  private static dispatch(msgId: number, data: Record<string, unknown>): void {
+    if (msgId === MsgId.AUTH_OK) {
+      this.onAuthOk(data);
       return;
     }
-    if (frame.type === "world") {
-      // 世界快照（#35）：进图应答与重生广播同形，形状的解释在 CombatChannel
-      CombatChannel.dispatchWorld(frame.data);
+    if (msgId === MsgId.KICKED) {
+      // 对端把我顶掉了。onClose 紧跟其后（关闭码 1006），这里先立标记，
+      // 保证 onClose 不做重连 —— 抢回来只会互相踢。
+      this.kicked = true;
+      console.warn("[realtime] 本连接已被顶掉（账号已在别处连接），不再重连");
       return;
     }
-    if (frame.type === "mapEnterResult") {
-      // 换图判定（#606）：服务端说能不能去这张图，决定权在调用方（CombatChannel 的等待者）
-      CombatChannel.dispatchMapEnterResult(frame.data);
-      return;
-    }
-    if (frame.type === "changeChannelResult") {
-      // 换线判定（#1000 / #1016）：成功也回这一帧，真换房时紧跟着还有一帧 world
-      CombatChannel.dispatchChangeChannelResult(frame.data);
-      return;
-    }
-    if (frame.type === "monster-ai") {
-      // 怪物 AI 广播（#323）：位置增量 + 普攻命中事件，形状的解释在 CombatChannel
-      CombatChannel.dispatchMonsterAi(frame.data);
-      return;
-    }
-    if (frame.type === "players") {
-      // 玩家互见广播（#324）：同图玩家的位置 / 血量 / 移动标记互见，形状的解释在 CombatChannel
-      CombatChannel.dispatchPlayers(frame.data);
-      return;
-    }
-    if (frame.type === "entityEnter") {
-      // AOI 进出视野（#810）：刚走进视野的怪与玩家，形状的解释在 CombatChannel
-      CombatChannel.dispatchEntityEnter(frame.data);
-      return;
-    }
-    if (frame.type === "entityLeave") {
-      // AOI 离开视野（#810）：只带 id，客户端拆节点
-      CombatChannel.dispatchEntityLeave(frame.data);
-      return;
-    }
-    if (frame.type === "statuses") {
-      // 本人状态快照（#826 第三批）：被怪物挂上眩晕 / 灼烧时服务端主动推，
-      // 不经过 settle —— 不接这条的话要等下一次出手被拒才知道自己被控了
-      CombatChannel.dispatchStatuses(frame.data);
-      return;
-    }
-    if (frame.type === "picked") {
-      // 拾取结果（#325）：格子级入包的应答，形状的解释在 CombatChannel
-      CombatChannel.dispatchPicked(frame.data);
-      return;
-    }
-    if (frame.type === "dropSpawn") {
-      // 掉落出现（#802）：同图广播，含击杀者自己 —— 铺地只走这一条（#804）
-      CombatChannel.dispatchDropSpawn(frame.data);
-      return;
-    }
-    if (frame.type === "dropRemove") {
-      // 掉落消失（#802）：被捡走 / 过期 / 单图超限被挤掉，客户端按 id 收节点
-      CombatChannel.dispatchDropRemove(frame.data);
-      return;
-    }
-    if (frame.type === "dropNotice") {
-      // 稀有掉落全服公告（#802）：用现有系统飘字展示，不进聊天
-      CombatChannel.dispatchDropNotice(frame.data);
-      return;
-    }
-    if (frame.type === "chat") {
-      // 聊天广播（#395）：世界 / 帮会 / 私聊同形，形状的解释在 CombatChannel
-      CombatChannel.dispatchChat(frame.data);
-      return;
-    }
-    if (frame.type === "quest") {
-      // 任务进度（#396）：只推给本人，形状的解释在 CombatChannel
-      CombatChannel.dispatchQuest(frame.data);
-      return;
-    }
-    if (frame.type === "party") {
-      // 队伍快照（#399）：只在变化时发，空 partyId = 我此刻不在队伍
-      CombatChannel.dispatchParty(frame.data);
-      return;
-    }
-    if (frame.type === "partyInvite") {
-      // 组队邀请（#399）：只发给被邀请人
-      CombatChannel.dispatchPartyInvite(frame.data);
-      return;
-    }
-    if (frame.type === "expGain") {
-      // 队友击杀我分到的经验（#399）：服务端已入账，这里只负责让经验条与基线上跟上
-      CombatChannel.dispatchExpGain(frame.data);
-      return;
-    }
-    if (frame.type === "roleUpdate") {
-      // 角色权威快照（#541）：属性 / 战斗力 / 货币 / 等级血蓝以服务端为准，形状的解释在 CombatChannel
-      CombatChannel.dispatchRoleUpdate(frame.data);
-      return;
-    }
-    if (frame.type === "posCorrect") {
-      // 位置修正（#811）：服务端不认我刚才上报的位置（超速 / 穿墙），权威坐标随帧带回
-      CombatChannel.dispatchPosCorrect(frame.data);
-      return;
-    }
-    if (frame.type === "path") {
-      // 寻路回执（#811）：服务端算好的路点，取代本地 A* 的结果
-      CombatChannel.dispatchPath(frame.data);
-      return;
-    }
-    if (frame.type === "error") {
-      // 服务端的拒绝（聊天限频 / 组队失败 / 参数不合法…）：**必须让玩家看见**，
-      // 否则点完按钮什么都不发生，只能反复点（#495）。形状的解释在 CombatChannel。
-      CombatChannel.dispatchServerError(frame.data);
-      this.clearPongTimer(); // error 说明对端还在说话，同样算「连接活着」
-      return;
-    }
-    // pong 是心跳应答 —— 算「这条连接活着」，撤掉超时判据（error 同理，但它在上面单列了一支）
-    if (frame.type === "pong") {
-      // RTT 采样（#767）：ping 发出 → pong 回来的本地往返。诊断关着时 noteRtt 是空操作
+    if (msgId === MsgId.HEARTBEAT_ACK) {
       if (this.pingSentAt !== null) {
         NetDiagnostics.noteRtt(Date.now() - this.pingSentAt);
-        // 时钟细校准（#769）：pong 也带服务端时刻，配上「我方发出时刻」能把单程时延扣掉
-        // （welcome 那次没得扣，只能算粗的）。插值的渲染时刻全靠这个偏差
-        const data = (frame.data ?? {}) as { serverTime?: unknown };
-        if (typeof data.serverTime === "number") ServerClock.sync(data.serverTime, this.pingSentAt);
+        const serverTime = data.serverTime;
+        if (typeof serverTime === "number") ServerClock.sync(serverTime, this.pingSentAt);
         this.pingSentAt = null;
       }
       this.clearPongTimer();
       return;
     }
+    if (msgId === MsgId.ERR || msgId === MsgId.TOO_FAST) {
+      CombatChannel.dispatchServerError(data);
+      this.clearPongTimer(); // 对端还在说话，算连接活着
+      return;
+    }
+
+    // ---- 业务帧：形状的解释全在 CombatChannel ----
+    switch (msgId) {
+      case MsgId.SETTLE:
+        CombatChannel.dispatchSettle(data);
+        return;
+      case MsgId.WORLD:
+        CombatChannel.dispatchWorld(data);
+        return;
+      case MsgId.MAP_ENTER_RESULT:
+        CombatChannel.dispatchMapEnterResult(data);
+        return;
+      case MsgId.CHANGE_CHANNEL_RESULT:
+        CombatChannel.dispatchChangeChannelResult(data);
+        return;
+      case MsgId.MONSTER_AI:
+        CombatChannel.dispatchMonsterAi(data);
+        return;
+      case MsgId.PLAYERS:
+        CombatChannel.dispatchPlayers(data);
+        return;
+      case MsgId.ENTITY_ENTER:
+        CombatChannel.dispatchEntityEnter(data);
+        return;
+      case MsgId.ENTITY_LEAVE:
+        CombatChannel.dispatchEntityLeave(data);
+        return;
+      case MsgId.STATUSES:
+        CombatChannel.dispatchStatuses(data);
+        return;
+      case MsgId.PICKED:
+        CombatChannel.dispatchPicked(data);
+        return;
+      case MsgId.DROP_SPAWN:
+        CombatChannel.dispatchDropSpawn(data);
+        return;
+      case MsgId.DROP_REMOVE:
+        CombatChannel.dispatchDropRemove(data);
+        return;
+      case MsgId.DROP_NOTICE:
+        CombatChannel.dispatchDropNotice(data);
+        return;
+      case MsgId.CHAT:
+        CombatChannel.dispatchChat(data);
+        return;
+      case MsgId.QUEST:
+        CombatChannel.dispatchQuest(data);
+        return;
+      case MsgId.PARTY:
+        CombatChannel.dispatchParty(data);
+        return;
+      case MsgId.PARTY_INVITE:
+        CombatChannel.dispatchPartyInvite(data);
+        return;
+      case MsgId.EXP_GAIN:
+        CombatChannel.dispatchExpGain(data);
+        return;
+      case MsgId.ROLE_UPDATE:
+        CombatChannel.dispatchRoleUpdate(data);
+        return;
+      case MsgId.POS_CORRECT:
+        CombatChannel.dispatchPosCorrect(data);
+        return;
+      case MsgId.PATH:
+        CombatChannel.dispatchPath(data);
+        return;
+      default:
+        // 不认识的消息不该让连接断掉（协议口径：只回 error、不断开）
+        console.warn(`[realtime] 未知 msgId=${msgId}，已忽略`);
+        return;
+    }
+  }
+
+  /** AUTH_OK：就是以前的 welcome（首次连上 / 断线回来都在这里收尾） */
+  private static onAuthOk(data: Record<string, unknown>): void {
+    if (data.ok !== true) {
+      // 票过期或无效：重新取票即可，不能把人踢回登录页
+      console.warn(`[realtime] 握手被拒：${String(data.message ?? "未知原因")}`);
+      this.closeSocket();
+      return;
+    }
+    const reconnected = this.everConnected;
+    this.everConnected = true;
+    this.attempts = 0;
+    this.wrongShardRetries = 0;
+    this.kicked = false;
+
+    const heartbeatMs = this.heartbeatMsOf(data.heartbeatMs);
+    const rawId = data.userId;
+    this.userId =
+      typeof rawId === "string" ? rawId : typeof rawId === "number" ? String(rawId) : null;
+    // 时钟粗校准：AUTH_OK 自带服务端时刻（无 RTT 补偿，误差 ≤ 半个 RTT，
+    // 第一次心跳应答会用「发出时刻 + 半程」细校准）
+    if (typeof data.serverTime === "number") ServerClock.sync(data.serverTime);
+
+    this.clearHandshakeTimer();
     this.clearPongTimer();
+    this.armPing(heartbeatMs);
+    console.info(`[realtime] 已连接（账号 ${this.userId ?? "?"}，心跳 ${heartbeatMs}ms）`);
+    // 补发最近一次进图登记：断线回来服务端不记得这个观看者了；
+    // 首次连接也要发 —— 建图常比连接快，那时 spawnAll 只记了 lastJoin 没有通道可发。
+    CombatChannel.resendWorldJoin();
+    this.emit(RealtimeStatus.Connected, { reconnected });
   }
 
   /**
-   * 发送一条客户端消息（cast / targetsReset 这类业务帧）
+   * 发送一条客户端消息
    *
    * 连接不在 OPEN 态时静默丢弃并返回 false —— 调用方（CombatChannel）的 active 判据
-   * 就以连接状态为准，正常到不了这里；真到了（状态刚刚翻转）丢一条也无妨，
-   * 客户端的出手本来就要以「服务端回的结算」为准。
+   * 以连接状态为准；真到了这里（状态刚翻转）丢一条无妨，出手结果本来就以结算为准。
    */
-  static send(message: object): boolean {
+  static send(msgId: number, data?: object): boolean {
+    return this.sendRaw(msgId, data);
+  }
+
+  private static sendRaw(msgId: number, data?: object): boolean {
     const socket = this.socket;
     if (!socket || socket.readyState !== SOCKET_OPEN) return false;
-    socket.send(JSON.stringify(message));
+    socket.send(encodeFrame(msgId, data));
     return true;
   }
 
-  /**
-   * 起心跳定时器（间隔取服务端 welcome 给的值，兜底见 configs/network.realtime）
-   *
-   * 定时器只负责「按节拍去 ping」，掉线判定在 ping 里挂的应答超时上（见 ping 的说明）。
-   */
+  /** 起心跳定时器（间隔取服务端 AUTH_OK 给的值，兜底见 configs/network.realtime） */
   private static armPing(interval: number): void {
     this.clearPingTimer();
     this.pingTimer = setInterval(() => this.ping(), interval);
@@ -452,35 +446,20 @@ export default class RealtimeClient {
   /**
    * 发一次心跳
    *
-   * **上一发还没回音时不发第二发**，也不重置判据 —— 否则心跳间隔比应答超时短时
-   * （服务端给的 `heartbeatMs` 可能就是这样），每发一次都把超时判据往后推，
-   * 「一直没人应」就永远等不到判据触发（这个坑是 test-realtime 的 E 组抓出来的）。
+   * **上一发还没回音时不发第二发**，也不重置判据 —— 否则心跳间隔比应答超时短时，
+   * 每发一次都把判据往后推，「一直没人应」就永远等不到触发。
    */
   private static ping(): void {
     const socket = this.socket;
     if (!socket || socket.readyState !== SOCKET_OPEN) return;
     if (this.pongTimer) return;
-    // 发出时刻先记（#767 RTT 采样 + #769 时钟校准都要用它；诊断关着时 noteRtt 自己会空操作）
     this.pingSentAt = Date.now();
-    socket.send(JSON.stringify({ type: "ping" }));
+    this.sendRaw(MsgId.HEARTBEAT_REQ, { t: this.pingSentAt });
     this.pongTimer = setTimeout(() => {
       this.pongTimer = null;
-      // socket 层不会自己发现对端没了（拔网线 / NAT 表过期都会留下一条「看起来还在」的连接）
       console.warn("[realtime] 心跳无应答，判为掉线");
       this.closeSocket();
     }, networkConfig.realtime.pongTimeout);
-  }
-
-  private static parseFrame(raw: unknown): ServerFrame | null {
-    if (typeof raw !== "string") return null;
-    try {
-      const parsed = JSON.parse(raw) as ServerFrame;
-      return parsed && typeof parsed === "object" ? parsed : null;
-    } catch {
-      // 不认识的帧不该让连接断掉（协议里也是这个口径：不认识的消息回 error 帧、不断开）
-      console.warn("[realtime] 收到不是合法 JSON 的帧");
-      return null;
-    }
   }
 
   private static heartbeatMsOf(fromServer: unknown): number {
@@ -494,22 +473,25 @@ export default class RealtimeClient {
 
   private static onClose(code: number, reason: string): void {
     const wasConnected = this.currentStatus === RealtimeStatus.Connected;
+    const wasKicked = this.kicked;
     this.clearTimers();
     this.socket = null;
     this.userId = null;
+    this.pendingTicket = "";
+    this.kicked = false;
     // 自己停的（stop）已经在 stop() 里收过尾，onClose 不会被走到；这里兜一层
     if (this.stopped) return;
 
-    if (code === REALTIME_CLOSE.REPLACED) {
-      // 别处已经连上了：抢回来只会互相踢。停在这里，等下次进游戏再连
+    // 被顶掉：对端先发 KICKED 再关连接，关闭码实测是 1006（框架关连接不带 code）。
+    // 4000 保留兼容（旧服务端用它表达同一件事）。
+    if (wasKicked || code === REALTIME_CLOSE.REPLACED) {
       this.stopped = true;
-      console.warn("[realtime] 本连接已被顶掉（账号已在别处连接），不再重连");
+      console.warn("[realtime] 本连接已被顶掉，不再重连");
       this.emit(RealtimeStatus.Disconnected, { lost: wasConnected, willRetry: false, reason: reason || `close=${code}` });
       return;
     }
 
-    // 区维护 / 区被合并（#961）：重连也会被同样的理由拒掉，只会变成空转的重连风暴。
-    // 停在这里，由上层（维护提示 / 回登录页）接管 —— 完整交互在 #962 做。
+    // 区维护 / 区被合并：重连也会被同样理由拒掉，只会变成空转风暴
     if (code === REALTIME_CLOSE.MAINTENANCE || code === REALTIME_CLOSE.ZONE_MERGED) {
       this.stopped = true;
       console.warn(`[realtime] 本区暂不可进（${reason || `close=${code}`}），不再重连`);
@@ -517,9 +499,7 @@ export default class RealtimeClient {
       return;
     }
 
-    // 连错分片（#770）：重新取票就能拿到正确的 shard，所以**不退避、立刻重开一次**。
-    // 不能按普通掉线走退避 —— 那是给「网络不好」的，这里的失败是确定性的、重试一次就好。
-    // 连着重试几次还错（服务端两侧口径不一致）就退回退避，别把自己变成压服务端的那只手。
+    // 连错分片：重新取票就能拿到正确的 shard，不退避、立刻重开一次
     if (code === REALTIME_CLOSE.WRONG_SHARD && this.wrongShardRetries < 2) {
       this.wrongShardRetries += 1;
       console.info(`[realtime] 连接落在错误的分片上（第 ${this.wrongShardRetries} 次），重新取票后立即重连`);
@@ -536,8 +516,7 @@ export default class RealtimeClient {
   /**
    * 安排一次重连：指数退避（首个间隔取自配置，此后每失败一次翻倍，封顶见配置）
    *
-   * 退避是必须的：服务端重启 / 网络断掉时，不打退避的重连会变成每秒几十次的空转，
-   * 而客户端自己就成了把服务端拖住的那只手。
+   * 不打退避的重连会变成每秒几十次的空转，客户端自己就成了把服务端拖住的那只手。
    */
   private static scheduleRetry(): void {
     if (this.stopped) return;
@@ -558,7 +537,7 @@ export default class RealtimeClient {
     try {
       socket.close();
     } catch {
-      // 已经关了：close 事件的回调仍会到，不用在这里补
+      // 已经关了：close 事件的回调仍会到
     }
   }
 

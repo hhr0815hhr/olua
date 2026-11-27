@@ -43,6 +43,9 @@ const FILES = [
   "ui/utils/net/NetDiagnostics.ts",
   // #769：RealtimeClient 用它做时钟校准（welcome / pong 两个口子），插值的时间基准
   "ui/utils/net/ServerClock.ts",
+  // TSF 原生帧编解码与消息号（RealtimeClient 全部收发都过它俩）
+  "ui/utils/net/Codec.ts",
+  "ui/utils/net/MsgId.ts",
   "ui/utils/net/RealtimeClient.ts",
   "ui/utils/net/CombatChannel.ts",
 ];
