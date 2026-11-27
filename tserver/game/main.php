@@ -1,7 +1,7 @@
 <?php
 
 use App\World;
-use Olua\Protocol\MsgId;
+use Shared\Protocol\MsgId;
 use TSF\Gateway\Gateway;
 use TSF\Gateway\RateLimiter;
 use TSF\Gateway\SessionManager;

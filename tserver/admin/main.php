@@ -1,8 +1,8 @@
 <?php
 
-use Olua\Auth\Jwt;
-use Olua\Http\Envelope;
-use Olua\Http\HttpServer;
+use Shared\Infra\Auth\Jwt;
+use Shared\Support\Http\Envelope;
+use Shared\Support\Http\HttpServer;
 use TSF\Http\Middleware\CorsMiddleware;
 use TSF\Http\Request;
 use TSF\Http\Response;

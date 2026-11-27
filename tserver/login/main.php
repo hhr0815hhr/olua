@@ -1,8 +1,8 @@
 <?php
 
-use Olua\Auth\Jwt;
-use Olua\Http\Envelope;
-use Olua\Http\HttpServer;
+use Shared\Infra\Auth\Jwt;
+use Shared\Support\Http\Envelope;
+use Shared\Support\Http\HttpServer;
 use TSF\Gateway\TokenAuth;
 use TSF\Http\Middleware\CorsMiddleware;
 use TSF\Http\Request;
@@ -33,11 +33,11 @@ function main(): void
     //   OLUA_MIGRATE=status ./login   → 只看迁移状态
     $cli = getenv("OLUA_MIGRATE");
     if ($cli === "1") {
-        Bootstrap::exitWith(\Olua\Db\Migrate::run($base));
+        Bootstrap::exitWith(\Shared\Infra\Db\Migrate::run($base));
         return;
     }
     if ($cli === "status") {
-        Bootstrap::exitWith(\Olua\Db\Migrate::status($base));
+        Bootstrap::exitWith(\Shared\Infra\Db\Migrate::status($base));
         return;
     }
 
@@ -64,10 +64,10 @@ function main(): void
     });
 
     // ---- 账号 / 区服 / 角色 / 配置快照（真实库）----
-    \App\Routes\Auth::register($app);
-    \App\Routes\Zone::register($app);
-    \App\Routes\Role::register($app);
-    \App\Routes\GameConfig::register($app);
+    \App\Handlers\Auth::register($app);
+    \App\Handlers\Zone::register($app);
+    \App\Handlers\Role::register($app);
+    \App\Handlers\GameConfig::register($app);
 
     // ---- 取 WS 入场票（需玩家 JWT）----
     $app->post("/api/realtime/ticket", function (Request $req) use ($secret, $ticketTtl, $gateway, $ticketAuth): Response {

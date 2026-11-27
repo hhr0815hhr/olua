@@ -11,22 +11,38 @@
 
 **玩家侧接口前缀统一 `/api`**；WS 走 `game`，进场用一次性 ticket（`POST /api/realtime/ticket`）。
 
-## 目录
+## 目录（按 TSF 0.17 分层骨架）
+
+分层不是风格问题，是**依赖方向**问题：`Domain` 不许 import 任何东西（连 TSF 都不行），
+这样规则可以毫秒级单测；`Infra` 才知道数据库长什么样；`App` 只做编排。
 
 ```
-shared/src/
-  Auth/      JWT 与密码哈希
-  Config/    配置装载
-  Db/        仓储层（RoleRepo / DropRepo / CombatRepo / WorldRepo …）
-  Game/      纯玩法算法：RoleAuthority / Attributes / ExpSettlement / LevelCurve /
-             NavGrid / RoomKey / Bag / InitialRole
-  Http/      Envelope（统一响应壳）+ HttpServer（Swoole 装配）
-  Protocol/  MsgId 等协议常量
-login/src/Routes/   Auth / Role / Zone / GameConfig
-game/src/           World（在场与 AI）/ Combat / Drop
-tools/              冒烟与数据脚本（Node，直连库与 WS）
-migrations/         SQL 迁移（`001_x.mysql.sql`，由 TSF Migrator 执行）
+shared/src/                 两个进程共用的库（各自的 project.json 把它挂进 sources）
+  Protocol/   MsgId 等协议常量
+  Domain/     纯规则：RoleAuthority / Attributes / ExpSettlement / LevelCurve /
+              NavGrid / RoomKey / Bag / InitialRole
+  Infra/      外部世界：Db/（仓储与连接）· Auth/（JWT、密码）· Config/（快照）
+  Support/    Http/（Envelope 统一响应壳 + HttpServer 装配）
+login/src/App/Handlers/      Auth / Role / Zone / GameConfig（HTTP handler）
+game/src/App/                World（在场与 AI）/ Combat / Drop
+tests/run.php                Domain 单测入口（不编译、不起服务）
+tests/unit/                  BagTest / RoomKeyTest …
+tools/                       冒烟与数据脚本（Node，直连库与 WS）
+migrations/                  SQL 迁移（`001_x.mysql.sql`，由 TSF Migrator 执行）
 ```
+
+跑单测（**不需要编译，也不需要数据库**）：
+
+```bash
+php85 tests/run.php
+```
+
+### 还没搬完的部分
+
+- `game/src/App/` 目前还是**静态类**（`World::tick()` 之类），不是骨架里的 Service actor。
+  转成 Service 要改状态归属与调用方式（`spawn()` + 内部消息），属于行为性改动，单独一轮做。
+- `Domain/` 里 `Attributes` / `LevelCurve` / `ExpSettlement` / `NavGrid` 仍然接 `Db` 参数，
+  还没做到"零依赖"。要做到得先把曲线、碰撞这些配置在 `Infra` 读成数组再注入。
 
 ## 本地跑
 

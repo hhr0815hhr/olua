@@ -1,6 +1,6 @@
 <?php
 
-namespace Olua\Protocol;
+namespace Shared\Protocol;
 
 /**
  * 业务消息号（**唯一来源**）。
